@@ -1,0 +1,24 @@
+import dotenv from 'dotenv';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+
+dotenv.config({ quiet: true });
+
+export const OMLX_BASE_URL =
+  process.env.OMLX_BASE_URL ?? 'http://127.0.0.1:8000/v1';
+export const OMLX_MODEL =
+  process.env.OMLX_MODEL ?? 'Qwen4-35B-A3B-oQ4e-mtp';
+export const OMLX_REASONING_EFFORT =
+  process.env.OMLX_REASONING_EFFORT ?? 'xhigh';
+
+export const omlx = createOpenAICompatible({
+  name: 'omlx',
+  baseURL: OMLX_BASE_URL,
+  apiKey: process.env.OMLX_API_KEY,
+  includeUsage: true,
+  transformRequestBody: (args) => ({
+    ...args,
+    reasoning_effort: args.reasoning_effort ?? OMLX_REASONING_EFFORT,
+  }),
+});
+
+export const localModel = omlx.chatModel(OMLX_MODEL);

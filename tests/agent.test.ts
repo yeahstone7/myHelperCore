@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { requestedCalls, runAgent } from '../src/agent.ts';
+import { localModel } from '../src/model.ts';
+
+test('run_js registers one tool and passes nested QuickJS results through the SDK', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-agent-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const code = 'const [t] = await tools.list({query:"echo"}); return await tools.call(t.name,{x:7})';
+  let round = 0;
+
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    assert.deepEqual(
+      request.tools?.map((tool) => tool.name),
+      ['run_js']
+    );
+    const first = round++ === 0;
+    if (first) {
+      assert.doesNotMatch(JSON.stringify(request.prompt), /hidden_field/);
+    } else {
+      assert.match(JSON.stringify(request.prompt.at(-1)), /message-7/);
+    }
+    const reason = first ? 'tool-calls' : 'stop';
+    return {
+      content: first
+        ? [{ type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: JSON.stringify({ code }) }]
+        : [{ type: 'text', text: 'done' }],
+      finishReason: { unified: reason, raw: reason },
+      warnings: [],
+      usage: {
+        inputTokens: { total: 5, noCache: 3, cacheRead: 2, cacheWrite: 0 },
+        outputTokens: { total: 3, text: 2, reasoning: 1 },
+      },
+    };
+  });
+
+  const result = await runAgent({
+    cwd,
+    prompt: 'Use echo once.',
+    maxSteps: 2,
+    deferDomainSchemas: true,
+    extraTools: [
+      {
+        name: 'demo__echo',
+        namespace: 'demo',
+        description: 'echo',
+        inputSchema: { type: 'object', properties: { hidden_field: { type: 'string' } } },
+        execute: ({ x }) => 'message-' + x,
+      },
+    ],
+  });
+
+  assert.equal(result.finalText, 'done');
+  assert.equal(result.stepCount, 2);
+  assert.equal(result.totalToolCalls, 1);
+  assert.equal(result.toolErrors, 0);
+  assert.equal(result.innerHelperCalls.list_tools, 1);
+  assert.equal(result.innerHelperCalls.call_tool, 1);
+  assert.equal(result.totalTokens, 16);
+});
+
+test('a direct call to a JS helper is counted as an attempt, never executed by the SDK', async (t) => {
+  let first = true;
+  t.mock.method(localModel, 'doGenerate', async () => {
+    const toolCall = first;
+    first = false;
+    return {
+      content: toolCall
+        ? [{ type: 'tool-call', toolName: 'tools.read', toolCallId: 'bad', input: '{"path":"unknown"}' }]
+        : [{ type: 'text', text: 'finished' }],
+      finishReason: { unified: toolCall ? 'tool-calls' : 'stop', raw: 'test' },
+      warnings: [],
+      usage: {
+        inputTokens: { total: 2, noCache: 2, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 1, text: 1, reasoning: 0 },
+      },
+    };
+  });
+
+  const result = await runAgent({ cwd: tmpdir(), prompt: 'Invalid call test', maxSteps: 2 });
+  assert.equal(result.totalToolCalls, 0);
+  assert.equal(result.innerHelperCalls.read, 0);
+  assert.equal(requestedCalls(result), 1);
+});

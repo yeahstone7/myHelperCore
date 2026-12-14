@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { QuickJsRunner } from '../src/sandbox/runner.ts';
+import type { DomainToolSpec } from '../src/tools.ts';
+
+async function setup(t: TestContext, tools: DomainToolSpec[] = []) {
+  const dir = await mkdtemp(join(tmpdir(), 'myhelper-qjs-test-'));
+  const runner = new QuickJsRunner(dir, tools);
+  t.after(async () => {
+    await runner.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return runner;
+}
+
+test('reuses Worker thread while QuickJS globals, prototypes and output reset between scripts', async (t) => {
+  const runner = await setup(t);
+  const first = await runner.run('globalThis.x = 3; Array.prototype.x = 4; text("first"); return x');
+  const tid = runner.threadId;
+  assert.ok(tid && tid > 0);
+  assert.equal(first.exitCode, 0);
+  assert.equal(first.output, 'first\n3');
+
+  const next = await runner.run(
+    'return [typeof x, typeof [].x, typeof process, typeof require, typeof fetch, typeof setTimeout]'
+  );
+  assert.equal(next.exitCode, 0);
+  assert.equal(runner.threadId, tid);
+  assert.deepEqual(JSON.parse(next.output), Array(6).fill('undefined'));
+
+  await runner.close();
+  assert.equal(runner.threadId, undefined);
+  await assert.rejects(runner.run('return 1'), /closed/);
+});
+
+test('FIFO scripts, persistent files and read/edit/write/bash metrics', async (t) => {
+  const runner = await setup(t);
+  const [a, b] = await Promise.all([
+    runner.run('await tools.write({path:"note",content:"one"})'),
+    runner.run(`
+      await tools.edit({path:"note",edits:[{oldText:"one",newText:"two"}]})
+      const [note, result] = await Promise.all([
+        tools.read({path:"note"}), tools.bash({command:"cat note; exit 7"})
+      ])
+      return [note, result.output, result.exitCode, sha256(note)]
+    `),
+  ]);
+  assert.equal(a.exitCode, 0);
+  assert.equal(b.exitCode, 0);
+  assert.equal(a.innerCalls.write, 1);
+  assert.deepEqual({ ...b.innerCalls }, { edit: 1, read: 1, bash: 1 });
+  assert.deepEqual(JSON.parse(b.output), [
+    'two',
+    'two',
+    7,
+    createHash('sha256').update('two').digest('hex'),
+  ]);
+});
+
+test('domain discovery, errors and concurrent calls resolved out of order', async (t) => {
+  const replies: number[] = [];
+  const runner = await setup(t, [
+    {
+      name: 'demo__echo',
+      namespace: 'demo',
+      description: 'echo input',
+      inputSchema: { type: 'object' },
+      execute: async ({ n }) => {
+        if (n === 1) await delay(25);
+        replies.push(Number(n));
+        return { n };
+      },
+    },
+  ]);
+
+  const result = await runner.run(`
+    const [spec] = await tools.list({namespace:"demo", query:"echo"})
+    const values = await Promise.all([1,2].map(n => tools.call(spec.name,{n})))
+    try { await tools.call("missing") } catch (e) { return [values, e.message] }
+  `);
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(replies, [2, 1]);
+  assert.deepEqual(JSON.parse(result.output), [[{ n: 1 }, { n: 2 }], 'Unknown tool: missing']);
+  assert.deepEqual({ ...result.innerCalls }, { list_tools: 1, call_tool: 3 });
+});
+
+test('invalid input, syntax, runtime and OOM errors are contained and returned to the model', async (t) => {
+  const runner = await setup(t);
+  for (const [code, match] of [
+    ['return (', /SyntaxError/],
+    ['throw new Error("broken")', /broken/],
+    ['await tools.read({path:"../example"})', /outside workspace/],
+    ['await tools.write({path:"a"})', /content/],
+    ['const a = []; for (let i = 0; i < 1e7; i++) a.push("x".repeat(100));', /memory/i],
+  ] as const) {
+    const r = await runner.run(code);
+    assert.equal(r.exitCode, 1, `expected exitCode 1 for: ${code}`);
+    assert.match(r.output, match);
+  }
+  assert.equal((await runner.run('return "alive"')).output, 'alive');
+});
+
+test('deadline covers sync loops, loops after await, and stalled promises, then recovers', async (t) => {
+  const runner = await setup(t);
+  for (const code of [
+    'for (;;) {}',
+    'await Promise.resolve(); for (;;) {}',
+    'await new Promise(() => {})',
+  ]) {
+    await runner.run('return 1');
+    const prevTid = runner.threadId;
+    const res = await runner.run(code, 0.15);
+    assert.equal(res.exitCode, 124, `expected timeout for: ${code}, got: ${res.output}`);
+    const after = await runner.run('return 7');
+    assert.equal(after.exitCode, 0);
+    assert.equal(after.output, '7');
+    assert.notEqual(runner.threadId, prevTid);
+  }
+});
+
+test('external cancellation recovers cleanly on the next call', async (t) => {
+  const runner = await setup(t);
+  await runner.run('return 1');
+  const controller = new AbortController();
+  const hang = runner.run('await new Promise(() => {})', 5, controller.signal);
+  await delay(25);
+  controller.abort();
+  assert.match((await hang).output, /cancelled/);
+  const next = await runner.run('return 2');
+  assert.equal(next.exitCode, 0);
+  assert.equal(next.output, '2');
+});
+
+test('missing await is reported without handle leaks and late results cannot bleed into next call', async (t) => {
+  const runner = await setup(t, [
+    {
+      name: 'slow',
+      description: 'slow',
+      inputSchema: { type: 'object' },
+      execute: async ({ n }) => {
+        await delay(Number(n));
+        return n;
+      },
+    },
+  ]);
+
+  const early = await runner.run('tools.call("slow", {n:40})');
+  assert.equal(early.exitCode, 1);
+  assert.match(early.output, /Await all/);
+  const next = await runner.run('return await tools.call("slow",{n:80})');
+  assert.equal(next.exitCode, 0);
+  assert.equal(next.output, '80');
+});
+
+test('output is bounded without splitting UTF-8 and shell does not inherit arbitrary parent variables', async (t) => {
+  const runner = await setup(t);
+  const large = await runner.run('console.log("文".repeat(40000))');
+  assert.equal(large.exitCode, 0);
+  assert.match(large.output, /truncated/);
+  assert.equal(large.output.includes('\ufffd'), false);
+  assert.ok(Buffer.byteLength(large.output, 'utf8') < 52000);
+
+  const readLong = await runner.run(`
+    await tools.write({path: "long", content: "文".repeat(40000)})
+    const text = await tools.read({path: "long"})
+    return [text.split("\\n")[0].length, text.includes("\\ufffd"), text.includes("truncated")]
+  `);
+  assert.deepEqual(JSON.parse(readLong.output), [Math.floor(51200 / 3), false, true]);
+
+  process.env.MYHELPER_TEST_MARKER = 'private';
+  try {
+    const env = await runner.run(
+      'return (await tools.bash({command: "echo $MYHELPER_TEST_MARKER; echo ok"})).output'
+    );
+    assert.equal(env.output.trim(), 'ok');
+    const limited = await runner.run(
+      'return (await tools.bash({command: "sleep 3", timeout:0.1})).exitCode'
+    );
+    assert.equal(limited.output, '124');
+    assert.ok(limited.durationMs < 2000);
+  } finally {
+    delete process.env.MYHELPER_TEST_MARKER;
+  }
+});
+
+test('cancelling a script also stops its active shell commands', async (t) => {
+  const runner = await setup(t);
+  await runner.run('return 1');
+  const result = await runner.run(
+    'await tools.bash({command:"sleep 0.45 && echo unexpected > late"})',
+    0.15
+  );
+  assert.equal(result.exitCode, 124);
+  assert.equal(result.innerCalls.bash, 1);
+  await delay(520);
+  assert.equal((await runner.run('return (await tools.bash({command:"test ! -f late"})).exitCode')).output, '0');
+});
