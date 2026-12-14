@@ -50,6 +50,9 @@ export interface BashResult {
   durationMs: number;
 }
 
+/**
+ * 将目标路径归一化为绝对路径并校验其位于工作区目录内，防止通过 `../` 或绝对路径越界访问。
+ */
 export function resolveWorkspacePath(cwd: string, targetPath: string): string {
   const root = path.resolve(cwd);
   const resolved = path.isAbsolute(targetPath)
@@ -62,6 +65,9 @@ export function resolveWorkspacePath(cwd: string, targetPath: string): string {
   return resolved;
 }
 
+/**
+ * 按最大字节数安全截断 UTF-8 字符串，回退跳过续字节以避免将多字节字符（如中文/Emoji）切碎成乱码。
+ */
 function sliceUtf8Bytes(text: string, maxBytes: number): string {
   const buf = Buffer.from(text, 'utf8');
   if (buf.length <= maxBytes) return text;
@@ -70,6 +76,9 @@ function sliceUtf8Bytes(text: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
+/**
+ * 头部截断（留头去尾）：供读文件使用，从首行向后收集内容，超出最大行数或字节数时停止。
+ */
 function truncateHead(lines: string[], maxLines = DEFAULT_MAX_LINES, maxBytes = DEFAULT_MAX_BYTES) {
   const kept: string[] = [];
   let bytes = 0;
@@ -103,6 +112,9 @@ function truncateHead(lines: string[], maxLines = DEFAULT_MAX_LINES, maxBytes = 
   };
 }
 
+/**
+ * 尾部截断（留尾去头）：供 Bash 输出使用，从末行向前收集内容并还原顺序，优先保留末尾关键报错日志。
+ */
 function truncateTail(text: string, maxLines = DEFAULT_MAX_LINES, maxBytes = DEFAULT_MAX_BYTES) {
   const lines = text.split('\n');
   const kept: string[] = [];
@@ -133,6 +145,9 @@ function truncateTail(text: string, maxLines = DEFAULT_MAX_LINES, maxBytes = DEF
   };
 }
 
+/**
+ * 读取工作区内文本文件，支持 1-indexed 的 offset/limit 分页切片，并对超长输出执行头部截断与续读提示。
+ */
 export async function execRead(cwd: string, input: ReadInput): Promise<string> {
   const absPath = resolveWorkspacePath(cwd, input.path);
   const raw = await readFile(absPath, 'utf8');
@@ -166,6 +181,9 @@ export async function execRead(cwd: string, input: ReadInput): Promise<string> {
   return output;
 }
 
+/**
+ * 在工作区内创建或覆盖 UTF-8 文本文件，必要时自动递归创建父目录。
+ */
 export async function execWrite(cwd: string, input: WriteInput): Promise<string> {
   const absPath = resolveWorkspacePath(cwd, input.path);
   await mkdir(path.dirname(absPath), { recursive: true });
@@ -173,6 +191,9 @@ export async function execWrite(cwd: string, input: WriteInput): Promise<string>
   return `Successfully wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`;
 }
 
+/**
+ * 对工作区内文件执行批量精确替换：校验每段 oldText 唯一匹配且区间不重叠，保留原换行符并一次性原子写回。
+ */
 export async function execEdit(cwd: string, input: EditInput): Promise<string> {
   const absPath = resolveWorkspacePath(cwd, input.path);
   if (!Array.isArray(input.edits) || input.edits.length === 0) {
@@ -237,6 +258,9 @@ export async function execEdit(cwd: string, input: EditInput): Promise<string> {
   return `Successfully applied ${matches.length} edit(s) to ${input.path}`;
 }
 
+/**
+ * 在工作区目录内执行 Bash 命令，支持环境变量白名单隔离、超时与 AbortSignal 进程组级联强杀，以及流式尾部截断。
+ */
 export async function execBash(
   cwd: string,
   input: BashInput,

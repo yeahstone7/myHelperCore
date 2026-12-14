@@ -62,10 +62,16 @@ export interface AgentRunResult {
   toolCalls: ToolCallMetric[];
 }
 
+/**
+ * 统计模型在各轮中实际尝试发起的工具调用总数（包含被 SDK 拦截未执行的无效调用）。
+ */
 export function requestedCalls(run: AgentRunResult): number {
   return run.steps.reduce((total, step) => total + step.toolCalls, 0);
 }
 
+/**
+ * 拼装 Agent 系统提示词：声明唯一工具 run_js、沙箱内可用 JS 接口、调度与质量规则，以及可选领域工具说明。
+ */
 export function buildSystemPrompt(options: RunAgentOptions): string {
   const { cwd, extraTools = [], deferDomainSchemas, extraInstructions } = options;
   const sections = [
@@ -118,6 +124,9 @@ export function buildSystemPrompt(options: RunAgentOptions): string {
   return sections.join('\n');
 }
 
+/**
+ * 启动一次完整的 Agent 会话：创建 QuickJS 沙箱运行器、注册唯一 run_js 工具、驱动多轮推理并汇总指标，结束时回收 Worker。
+ */
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, prompt, maxSteps = 40, verbose = false } = options;
   const runner = new QuickJsRunner(cwd, options.extraTools);

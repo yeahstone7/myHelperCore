@@ -64,10 +64,12 @@ interface ActiveRun {
 
 let active: ActiveRun | undefined;
 
+/** 向主线程发送工具调用请求或脚本执行完成消息。 */
 function post(msg: CallMessage | DoneMessage) {
   parentPort!.postMessage(msg);
 }
 
+/** 将 QuickJS 导出的异常对象格式化为可读错误文本，并附带 agent.js 行列号（限 2000 字符）。 */
 function formatError(dumped: unknown): string {
   if (dumped && typeof dumped === 'object') {
     const err = dumped as { name?: unknown; message?: unknown; stack?: unknown };
@@ -81,6 +83,7 @@ function formatError(dumped: unknown): string {
   return String(dumped).slice(0, 2000);
 }
 
+/** 判断 QuickJS 异常是否由超时中断处理器（interrupted）触发。 */
 function isInterrupted(dumped: unknown): boolean {
   if (dumped && typeof dumped === 'object') {
     const msg = (dumped as { message?: unknown }).message;
@@ -89,6 +92,7 @@ function isInterrupted(dumped: unknown): boolean {
   return typeof dumped === 'string' && dumped.includes('interrupted');
 }
 
+/** 排空 QuickJS 运行时内所有待执行的微任务队列（Promise 回调），防止异步链停滞。 */
 function drainJobs(runtime: QuickJSRuntime) {
   const res = runtime.executePendingJobs();
   if (res.error) {
@@ -96,6 +100,10 @@ function drainJobs(runtime: QuickJSRuntime) {
   }
 }
 
+/**
+ * 在全新 QuickJS Runtime + Context 中执行单段异步脚本：
+ * 设置内存/栈/超时中断限制、注入 tools/console/sha256 绑定、检查未 await 的调用并在 finally 彻底释放句柄。
+ */
 async function runScript(msg: RunMessage) {
   const { runId, code, maxBytes, maxLines, timeoutMs } = msg;
   const lines: string[] = [];
@@ -246,6 +254,7 @@ async function runScript(msg: RunMessage) {
   post({ type: 'done', runId, exitCode, output: output.join('\n').trimEnd() || '(no output)' });
 }
 
+/** 接收主线程返回的工具结果，反序列化后 resolve/reject 对应 QuickJS Promise 并推进微任务队列。 */
 function handleReply(msg: ReplyMessage) {
   if (!active || active.runId !== msg.runId) return;
   const deferred = active.pending.get(msg.id);

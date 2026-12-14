@@ -1,3 +1,4 @@
+// CLI 入口：解析 --cwd / --verbose 与任务提示词，启动单次 Agent 运行并输出最终结果与统计摘要。
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';

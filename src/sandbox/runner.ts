@@ -42,15 +42,18 @@ export class QuickJsRunner {
   private cancel?: (reason: string) => void;
   private closed = false;
 
+  /** 初始化运行器，绑定工作区根目录并建立可选领域工具索引表。 */
   constructor(cwd: string, extraTools: DomainToolSpec[] = []) {
     this.cwd = cwd;
     this.catalog = new Map(extraTools.map((t) => [t.name, t]));
   }
 
+  /** 返回当前存活 Worker 线程的 ID；未启动或已关闭时为 undefined。 */
   get threadId(): number | undefined {
     return this.worker?.threadId;
   }
 
+  /** 根据 Worker 发来的工具名校验参数并分发到对应的宿主工具或领域工具执行。 */
   private async dispatch({ name, args }: CallMessage, signal: AbortSignal) {
     switch (name) {
       case 'read':
@@ -88,6 +91,7 @@ export class QuickJsRunner {
     }
   }
 
+  /** 懒启动并挂载运行 QuickJS WASM 的 Worker 线程，监听异常退出以触发当前任务失败与回收。 */
   private start(): Worker {
     const worker = new Worker(new URL('./worker.ts', import.meta.url), {
       env: { LANG: process.env.LANG ?? '', TZ: process.env.TZ ?? '' },
@@ -105,12 +109,14 @@ export class QuickJsRunner {
     return worker;
   }
 
+  /** 终止指定 Worker 线程并清空内部引用，确保下次执行时重建干净线程。 */
   private stop(worker: Worker) {
     if (this.worker !== worker) return;
     this.worker = undefined;
     void worker.terminate();
   }
 
+  /** 按 FIFO 队列串行提交顶层 JS 脚本到沙箱执行（单段脚本内仍可并发调用多个宿主工具）。 */
   run(code: string, timeoutSeconds = 60, signal?: AbortSignal): Promise<ScriptResult> {
     const result = this.tail.then(() => this.execute(code, timeoutSeconds, signal));
     this.tail = result.then(
@@ -120,6 +126,7 @@ export class QuickJsRunner {
     return result;
   }
 
+  /** 执行单次脚本：管理主线程超时定时器、AbortSignal 取消、工具调用消息桥接及超时后 Worker 回收。 */
   private execute(code: string, timeoutSeconds: number, signal?: AbortSignal): Promise<ScriptResult> {
     if (this.closed) throw new Error('Runner is closed');
     signal?.throwIfAborted();
@@ -189,6 +196,7 @@ export class QuickJsRunner {
     });
   }
 
+  /** 关闭运行器：取消在途脚本、终止 Worker 线程并等待队列尾部的清理完成。 */
   async close() {
     this.closed = true;
     this.cancel?.('Runner closed');

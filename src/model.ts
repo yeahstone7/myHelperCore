@@ -10,11 +10,13 @@ export const OMLX_MODEL =
 export const OMLX_REASONING_EFFORT =
   process.env.OMLX_REASONING_EFFORT ?? 'xhigh';
 
+/** OpenAI 兼容模型客户端（默认连接 .env 中的 oMLX 服务），并注入推理强度参数。 */
 export const omlx = createOpenAICompatible({
   name: 'omlx',
   baseURL: OMLX_BASE_URL,
   apiKey: process.env.OMLX_API_KEY,
   includeUsage: true,
+  /** 透传请求体并补齐默认 reasoning_effort，使不同模型推理档位可由环境变量统一控制。 */
   transformRequestBody: (args) => ({
     ...args,
     reasoning_effort: args.reasoning_effort ?? OMLX_REASONING_EFFORT,

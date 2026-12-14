@@ -33,6 +33,9 @@ interface CompareTask {
 // No "// BUG" hints anywhere in source code. Graded with visible + 8 hidden acceptance tests.
 // ============================================================================
 
+/**
+ * 生成长程任务 A（10 文件订单账本服务）的初始工作区文件映射，包含规范文档、带隐蔽缺陷的源码及可见测试。
+ */
 function makeOrderLedgerWorkspace(): Record<string, string> {
   return {
     'package.json': JSON.stringify({ name: 'order-ledger-service', type: 'module' }, null, 2),
@@ -440,6 +443,9 @@ function makeOrderLedgerWorkspace(): Record<string, string> {
   };
 }
 
+/**
+ * 生成长程任务 A 的独立隐藏验收测试脚本，用于在不暴露给 Agent 的情况下检验边界条件与精度零漂移。
+ */
 function makeOrderHiddenAcceptanceTest(workspaceDir: string): string {
   const indexImport = path.join(workspaceDir, 'src', 'index.mjs');
   return [
@@ -527,6 +533,9 @@ function makeOrderHiddenAcceptanceTest(workspaceDir: string): string {
 // Long-Horizon Task B: 4-API (23 pages) Multi-Source Reconciliation + Local Code Fix + Report
 // ============================================================================
 
+/**
+ * 构造长程任务 B（4 组分页 API 跨系统对账）的模拟数据集、领域工具集、本地规则/带缺陷校验脚本与精确真值。
+ */
 function makeReconciliationScenario() {
   const fx: Record<string, number> = { USD: 1.0, EUR: 1.08, GBP: 1.27 };
   const tiers = ['enterprise', 'growth', 'starter'] as const;
@@ -935,10 +944,12 @@ interface Row {
   toolSec: number;
 }
 
+/** 对计数映射表的所有数值求和，用于汇总单次运行中的宿主工具总调用次数。 */
 function sumValues(rec: Record<string, number>): number {
   return Object.values(rec).reduce((a, b) => a + b, 0);
 }
 
+/** 在独立隔离的工作区中运行单个方案（base 或 myHelper）完成指定长程任务，并执行外部客观判分与清理。 */
 async function runOne(
   task: CompareTask,
   side: 'base (4-tool)' | 'myHelper (QuickJS)'

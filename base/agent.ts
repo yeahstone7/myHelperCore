@@ -4,6 +4,9 @@ import type { AgentRunResult, RunAgentOptions, StepMetric, ToolCallMetric } from
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
 
+/**
+ * 拼装 4 工具对照组（base）的系统提示词：说明 read/write/edit/bash 四个直接工具及并发与校验规则。
+ */
 export function buildBaseSystemPrompt(options: RunAgentOptions): string {
   const { cwd, extraInstructions } = options;
   const sections = [
@@ -30,6 +33,9 @@ export function buildBaseSystemPrompt(options: RunAgentOptions): string {
   return sections.join('\n');
 }
 
+/**
+ * 运行传统多工具对照组 Agent：直接向模型注册 read/write/edit/bash 及可选领域工具，记录同等口径的指标以便 A/B 对比。
+ */
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, prompt, maxSteps = 40, verbose = false, extraTools = [] } = options;
 
@@ -48,6 +54,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   let currentStepToolMs = 0;
   let toolErrors = 0;
 
+  /** 包装单次工具调用，统一统计调用次数、耗时、失败数并兜底把异常转为文本返给模型。 */
   async function record<T>(toolName: string, fn: () => Promise<T>): Promise<T | string> {
     innerHelperCalls[toolName] = (innerHelperCalls[toolName] ?? 0) + 1;
     const t0 = performance.now();
