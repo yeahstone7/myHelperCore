@@ -1,6 +1,6 @@
 import type { JSONSchema7 } from 'ai';
 
-/** 外部/领域工具的统一描述规范（供业务 API、MCP Server 或客户端协议工具接入）。 */
+/** 外部/领域工具的统一描述契约（供业务 API、MCP Server 或客户端协议工具接入）。 */
 export interface DomainToolSpec {
   /** 全局唯一工具名，建议带命名空间前缀，如 "billing__list_invoices"。 */
   name: string;
@@ -11,7 +11,7 @@ export interface DomainToolSpec {
   execute: (args: Record<string, unknown>) => Promise<unknown> | unknown;
 }
 
-/** execRead 的入参定义。 */
+/** execRead 的入参契约。 */
 export interface ReadInput {
   path: string;
   /** 1-indexed 起始行号（从第 1 行开始计数）。 */
@@ -20,7 +20,7 @@ export interface ReadInput {
   limit?: number;
 }
 
-/** execWrite 的入参定义。 */
+/** execWrite 的入参契约。 */
 export interface WriteInput {
   path: string;
   content: string;
@@ -32,20 +32,20 @@ export interface TextEdit {
   newText: string;
 }
 
-/** execEdit 的入参定义，支持单次对同一文件提交多处非重叠替换。 */
+/** execEdit 的入参契约，支持单次对同一文件提交多处非重叠替换。 */
 export interface EditInput {
   path: string;
   edits: TextEdit[];
 }
 
-/** execBash 的入参定义。 */
+/** execBash 的入参契约。 */
 export interface BashInput {
   command: string;
   /** 命令超时时间，单位为秒（默认 30 秒）。 */
   timeout?: number;
 }
 
-/** execBash 的执行结果。 */
+/** execBash 的执行结果契约。 */
 export interface BashResult {
   /** 进程退出码；超时固定返回 124。 */
   exitCode: number;

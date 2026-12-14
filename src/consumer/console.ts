@@ -1,4 +1,5 @@
-import type { ConsoleStreamConsumerOptions, StreamChunk, StreamConsumer, TextWriter } from './type/consumer.ts';
+import type { StreamChunk, StreamConsumer } from '../contract/consumer.ts';
+import type { ConsoleStreamConsumerOptions, TextWriter } from './type/consumer.ts';
 
 /**
  * 终端流式消费者：按 CLI 输出约定将正文增量（text-delta）实时输出到 stdout，

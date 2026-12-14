@@ -1,9 +1,7 @@
 import type { LanguageModel, ModelMessage, StepResult, ToolSet } from 'ai';
-import type { StreamConsumer } from '../../consumer/type/consumer.ts';
-import type { AgentContext } from '../../context/type/context.ts';
-import type { AgentRunResult, StepMetric, ToolCallMetric } from '../../type/agent.ts';
+import type { StepMetric, ToolCallMetric } from '../../contract/agent.ts';
 
-/** AiSdkAgentProducer 的构造配置。 */
+/** AiSdkAgentProducer 具体实现的构造配置。 */
 export interface AgentProducerOptions {
   model: LanguageModel;
   /** 记录到 AgentRunResult.model 中的可读模型名称。 */
@@ -19,16 +17,7 @@ export interface AgentProducerOptions {
   initialInnerHelperCalls?: Record<string, number>;
 }
 
-/**
- * 生产层契约：吃进原材料（AgentContext）与消费端（StreamConsumer），
- * 驱动完整多轮生产循环（AgentLoop）并产出最终会话结果。
- */
-export interface AgentProducer {
-  /** 执行完整的多轮生产循环，直至模型收敛或达到最大轮次上限。 */
-  produce(context: AgentContext, consumer: StreamConsumer): Promise<AgentRunResult>;
-}
-
-/** 单步模型流式推理的落定产物，供生产循环回写原材料与统计单轮指标。 */
+/** AiSdkAgentProducer 单步模型流式推理的内部落定产物。 */
 export interface SingleStepOutput {
   finishReason: string;
   text: string;
@@ -37,7 +26,7 @@ export interface SingleStepOutput {
   responseMessages: ModelMessage[];
 }
 
-/** 生产层单次会话的可变统计容器。 */
+/** AiSdkAgentProducer 单次会话内部的统计状态容器。 */
 export interface ProducerRunState {
   /** 会话启动时的 performance.now() 高精度时间戳（毫秒）。 */
   runStart: number;

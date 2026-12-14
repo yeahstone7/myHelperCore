@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { runAgent } from '../src/agent.ts';
 import { ConsoleStreamConsumer } from '../src/consumer/console.ts';
 import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
-import type { StreamChunk } from '../src/consumer/type/consumer.ts';
+import type { StreamChunk } from '../src/contract/consumer.ts';
 import { ConversationContext } from '../src/context/conversation.ts';
 import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';

@@ -1,8 +1,8 @@
-import type { StreamConsumer } from '../consumer/type/consumer.ts';
-import type { AgentPromptInput } from '../context/type/context.ts';
+import type { StreamConsumer } from './consumer.ts';
+import type { AgentPromptInput } from './context.ts';
 import type { DomainToolSpec } from './tools.ts';
 
-/** Agent 单次运行的配置参数。 */
+/** 不同场景 Agent 共享的顶层运行配置契约。 */
 export type RunAgentOptions = AgentPromptInput & {
   cwd: string;
   /** 允许的最大 LLM 推理轮次，默认 40。 */
@@ -11,11 +11,11 @@ export type RunAgentOptions = AgentPromptInput & {
   verbose?: boolean;
   /** 运行期动态接入的外部/领域工具列表（如业务 API 或 MCP 工具）。 */
   extraTools?: DomainToolSpec[];
-  /** 为 true 时不在系统提示词展开外部工具 Schema，改由模型通过 tools.list() 按需发现。 */
+  /** 为 true 时不在系统提示词展开外部工具 Schema，改由模型按需发现。 */
   deferDomainSchemas?: boolean;
   /** 可选：追加到系统提示词末尾的额外约束指令。 */
   extraInstructions?: string;
-  /** 可选：外部流式事件消费者（如 ConsoleStreamConsumer），用于在流式输出期间同步展示或推送。 */
+  /** 可选：外部流式事件消费者（如终端打印、SSE 推送或测试采集器）。 */
   streamConsumer?: StreamConsumer;
 };
 
@@ -53,7 +53,7 @@ export interface StepMetric {
   toolNames: string[];
 }
 
-/** 一次完整 Agent 会话的汇总结果与全量指标。 */
+/** 一次完整 Agent 会话的标准汇总结果与全量指标契约。 */
 export interface AgentRunResult {
   model: string;
   cwd: string;

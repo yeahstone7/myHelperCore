@@ -10,15 +10,17 @@
 
 ## 2. 目录与文件组织规范
 
-### 2.1 类型声明统一放同目录 `type/` 文件夹
-- 所有独立的 `interface` / `type` 声明统一放到**同级目录的 `type/` 文件夹**下（如 `src/type/`、`src/context/type/`、`src/producer/type/`、`src/consumer/type/`、`src/sandbox/type/`、`base/type/`）。
-- `type/` 目录下只放纯类型声明，不放运行时函数实现；引用类型时统一使用 `import type { ... }`。
+### 2.1 全局契约放 `src/contract/`，局部类型放同目录 `type/`
+- **全局跨层契约（`src/contract/`）**：所有跨层、跨场景通用的核心抽象接口与公共类型统一放 `src/contract/`（含架构规范文档 `src/contract/README.md` 与聚合入口 `src/contract/index.ts`），零运行时代码、零外部实现依赖。
+- **局部实现类型（`<module>/type/`）**：仅属于某个具体实现的构造配置或内部协议类型放到同级目录的 `type/` 文件夹下（如 `src/context/type/`、`src/producer/type/`、`src/consumer/type/`、`src/consumer/sandbox/type/`、`base/type/`）。
+- 契约与 `type/` 目录下均只放纯类型声明，不放运行时函数实现；引用类型时统一使用 `import type { ... }`。
 
 ### 2.2 三层契约解耦（原材料 / 生产 / 消费）
-- `src/context/`（原材料层）：维护系统指令、工具 Schema 与私有 `messages` 历史（`prepare` 领料 / `commit` 回库），不依赖 `producer/`、`consumer/`、`sandbox/`。
-- `src/producer/`（生产层）：内置完整多轮 `AgentLoop`、单步流式推理与指标汇总，**只面向 `context/type/` 与 `consumer/type/` 契约接口编程**，不引入两层的具体实现。
-- `src/consumer/`（消费层）：统一消费模型产出的全部流事件（如终端展示、组合广播、工具调用执行），不依赖 `context/`、`producer/`、`sandbox/`。
-- 顶层装配入口（`src/agent.ts`、`base/agent.ts`）负责将三层具体实现组装运行并管理外部资源生命周期。
+- 详细架构、闭环时序、契约不变式与多场景扩展指南见 `src/contract/README.md`。
+- `src/context/`（原材料层）：实现 `AgentContext`，维护系统指令、工具 Schema 与私有 `messages` 历史（`prepare` / `commit`），零外部副作用，仅向内依赖 `src/contract/`。
+- `src/producer/`（生产层）：实现 `AgentProducer`，内置完整多轮 `AgentLoop`、单步流式推理与指标汇总，仅向内依赖 `src/contract/`，工具/沙箱/展示无关。
+- `src/consumer/`（消费层）：实现 `StreamConsumer`，承接一切由模型输出驱动的副作用（终端展示 `console.ts`、组合广播 `composite.ts`、工具调用 `tool-call.ts`、`run_js` 代码执行 `run-js.ts` 及内置隔离沙箱 `sandbox/`），仅向内依赖 `src/contract/`。
+- 三层目录之间**严格零横向依赖**；顶层装配入口（`src/agent.ts`、`base/agent.ts` 或未来新场景入口）负责将三层具体实现拼装运行并调用 `flush` / `close` 收尾。
 
 ### 2.3 定义类文件（工具原语、共享方法、模型配置等）
 - 如 `src/tools.ts`、`src/metrics.ts`、`src/model.ts` 及 `src/context/`、`src/consumer/` 下的实现文件。
@@ -26,7 +28,7 @@
 - **跨文件共享函数抽离**：被 2 个及以上文件共同引用的函数，单独抽到定义类/工具类文件中导出（不挂在流程类文件上）。
 
 ### 2.4 流程类文件（生产循环、沙箱 Worker/Runner、装配与 CLI 入口、对比脚本等）
-- 如 `src/producer/agent-loop.ts`、`src/agent.ts`、`src/sandbox/worker.ts`、`src/sandbox/runner.ts`、`src/index.ts`、`base/agent.ts`、`base/compare.ts`。
+- 如 `src/producer/agent-loop.ts`、`src/agent.ts`、`src/consumer/sandbox/worker.ts`、`src/consumer/sandbox/runner.ts`、`src/index.ts`、`base/agent.ts`、`base/compare.ts`。
 - **唯一主入口置顶**：必须有一个明确的**主函数**放在 `import` 之后的最上方，并在主函数注释里写清主流程链路；若是有状态的流程类（如 `QuickJsRunner`），则只把极少数核心 `public` 入口方法（如 `run` / `close`）排在类最上方。
 - **辅助步骤自顶向下**：文件内其余辅助函数/私有方法**不对外导出**，均由主函数直接或间接调用，并按调用顺序自顶向下排列；单个函数尽量短小平铺，不搞 `XXXYYY` 式链式命名。
 - **调用深度约束**：单文件内从主函数出发的内部调用深度**建议控制在 2 层以内，最多不超过 3 层**；超过 3 层时优先拍平薄中转函数或拆出独立模块。

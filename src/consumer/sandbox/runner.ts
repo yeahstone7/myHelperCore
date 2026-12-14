@@ -7,8 +7,8 @@ import {
   execEdit,
   execRead,
   execWrite,
-} from '../tools.ts';
-import type { DomainToolSpec } from '../type/tools.ts';
+} from '../../tools.ts';
+import type { DomainToolSpec } from '../../contract/tools.ts';
 import type { CallMessage, DoneMessage, ReplyMessage, RunMessage } from './type/protocol.ts';
 import type { ScriptResult } from './type/runtime.ts';
 

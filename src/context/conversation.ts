@@ -1,10 +1,6 @@
 import type { ModelMessage, ToolResultPart, ToolSet } from 'ai';
-import type {
-  AgentContext,
-  AgentPromptInput,
-  ConversationContextOptions,
-  StepMaterial,
-} from './type/context.ts';
+import type { AgentContext, AgentPromptInput, StepMaterial } from '../contract/context.ts';
+import type { ConversationContextOptions } from './type/context.ts';
 
 /**
  * 通用对话原材料实现：持有私有 messages 历史，提供标准的领料（prepare）与回库（commit）能力，

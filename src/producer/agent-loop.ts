@@ -1,13 +1,13 @@
 import { streamText, type LanguageModel } from 'ai';
-import type { StreamConsumer, ToolExecutionRecord } from '../consumer/type/consumer.ts';
-import type { AgentContext, StepMaterial } from '../context/type/context.ts';
-import type { AgentRunResult } from '../type/agent.ts';
 import type {
+  AgentContext,
   AgentProducer,
-  AgentProducerOptions,
-  ProducerRunState,
-  SingleStepOutput,
-} from './type/producer.ts';
+  AgentRunResult,
+  StepMaterial,
+  StreamConsumer,
+  ToolExecutionRecord,
+} from '../contract/index.ts';
+import type { AgentProducerOptions, ProducerRunState, SingleStepOutput } from './type/producer.ts';
 
 /**
  * 基于 Vercel AI SDK 单步 streamText 的生产层实现：

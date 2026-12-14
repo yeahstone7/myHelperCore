@@ -2,16 +2,17 @@ import { jsonSchema, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { CompositeStreamConsumer } from '../src/consumer/composite.ts';
 import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
+import { ConversationContext } from '../src/context/conversation.ts';
 import type {
+  AgentRunResult,
+  RunAgentOptions,
   StreamConsumer,
   ToolCallInvocation,
   ToolExecutionOutcome,
-} from '../src/consumer/type/consumer.ts';
-import { ConversationContext } from '../src/context/conversation.ts';
+} from '../src/contract/index.ts';
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
-import type { AgentRunResult, RunAgentOptions } from '../src/type/agent.ts';
 
 /**
  * 主函数：装配传统 4 工具对照组的原材料与并行工具消费端，并复用同一个 AiSdkAgentProducer
@@ -42,6 +43,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     return await producer.produce(context, consumer);
   } finally {
     await consumer.flush?.();
+    await consumer.close?.();
   }
 }
 

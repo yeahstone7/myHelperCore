@@ -1,6 +1,6 @@
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
-import type { RunAgentOptions } from '../type/agent.ts';
+import type { RunAgentOptions } from '../contract/agent.ts';
 import { ConversationContext } from './conversation.ts';
 
 /** 构造 Code-Mode（单工具 `run_js`）模式所需的原材料上下文：系统提示词、工具 Schema 与初始消息历史。 */
@@ -77,8 +77,8 @@ function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
   return sections.join('\n');
 }
 
-/** `run_js` 工具的入参校验 Schema（同时供原材料声明与工具执行端解析复用）。 */
-export const runJsInputSchema = z.object({
+/** `run_js` 工具的入参校验 Schema。 */
+const runJsInputSchema = z.object({
   code: z.string().describe('JavaScript source code to execute'),
   timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
 });

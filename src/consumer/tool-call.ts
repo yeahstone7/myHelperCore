@@ -1,11 +1,11 @@
 import type {
   StreamChunk,
   StreamConsumer,
-  ToolCallConsumerOptions,
   ToolCallHandler,
   ToolCallInvocation,
   ToolExecutionRecord,
-} from './type/consumer.ts';
+} from '../contract/consumer.ts';
+import type { ToolCallConsumerOptions } from './type/consumer.ts';
 
 /**
  * 工具调用消费者：专门消费模型流中合法的 `tool-call` 事件，调用注入处理器执行并统一计时、捕获异常、

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { BashInput, BashResult, EditInput, ReadInput, WriteInput } from './type/tools.ts';
+import type { BashInput, BashResult, EditInput, ReadInput, WriteInput } from './contract/tools.ts';
 
 // 宿主工具默认安全上限：最多 2000 行 / 50 KiB 输出，Bash 默认超时 30 秒
 export const DEFAULT_MAX_LINES = 2000;

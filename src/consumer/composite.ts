@@ -1,4 +1,4 @@
-import type { StreamChunk, StreamConsumer, ToolExecutionRecord } from './type/consumer.ts';
+import type { StreamChunk, StreamConsumer, ToolExecutionRecord } from '../contract/consumer.ts';
 
 /**
  * 组合流式消费者：将生产层吐出的每条 StreamChunk 按注册顺序广播给多个消费者，
@@ -34,6 +34,13 @@ export class CompositeStreamConsumer implements StreamConsumer {
   async flush(): Promise<void> {
     for (const consumer of this.consumers) {
       await consumer.flush?.();
+    }
+  }
+
+  /** 依次关闭所有已注册的消费者并释放其持有的外部资源。 */
+  async close(): Promise<void> {
+    for (const consumer of this.consumers) {
+      await consumer.close?.();
     }
   }
 }
