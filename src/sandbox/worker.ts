@@ -86,6 +86,7 @@ function handleReply(msg: ReplyMessage) {
     const strH = vm.newString(msg.payload);
     const parsedRes = vm.callFunction(parseJsonFn, vm.undefined, strH);
     strH.dispose();
+
     if (parsedRes.error) {
       const dumped = vm.dump(parsedRes.error);
       parsedRes.error.dispose();
@@ -101,6 +102,7 @@ function handleReply(msg: ReplyMessage) {
     deferred.reject(errH);
     errH.dispose();
   }
+
   deferred.dispose();
   drainJobs(runtime);
 }
@@ -114,6 +116,7 @@ function createOutputBuffer(maxBytes: number, maxLines: number): OutputBuffer {
   /** 追加一条文本日志，超出字节或行数预算时安全截断并标记。 */
   const emit = (value: string) => {
     if (truncated) return;
+
     const chunk = Buffer.from(value, 'utf8');
     const remaining = maxBytes - bytes;
     if (chunk.length > remaining) {
@@ -124,6 +127,7 @@ function createOutputBuffer(maxBytes: number, maxLines: number): OutputBuffer {
     } else {
       lines.push(value);
     }
+
     bytes += chunk.length + 1;
     if (lines.length > maxLines) truncated = true;
   };
@@ -133,8 +137,10 @@ function createOutputBuffer(maxBytes: number, maxLines: number): OutputBuffer {
     const output = lines.length ? lines.join('\n').split('\n') : [];
     if (output.length > maxLines) truncated = true;
     output.length = Math.min(maxLines, output.length);
+
     if (truncated) output.push('[Output truncated. Filter the data or request fewer lines.]');
     if (failure) output.push(failure);
+
     return output.join('\n').trimEnd() || '(no output)';
   };
 
@@ -145,9 +151,11 @@ function createOutputBuffer(maxBytes: number, maxLines: number): OutputBuffer {
 function createSandbox(timeoutMs: number): SandboxHandles {
   const runtime = QuickJS.newRuntime();
   const deadline = Date.now() + timeoutMs;
+
   runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
   runtime.setMaxStackSize(MAX_STACK_BYTES);
   runtime.setInterruptHandler(shouldInterruptAfterDeadline(deadline));
+
   return { runtime, vm: runtime.newContext(), deadline };
 }
 
@@ -162,13 +170,16 @@ function installBindings(
 
   const callHostFn = vm.newFunction('__callHost', (nameH, argsJsonH) => {
     if (active?.runId !== runId) throw new Error('Script already finished');
+
     const name = vm.getString(nameH);
     const argsJson = argsJsonH ? vm.getString(argsJsonH) : '{}';
     const args = JSON.parse(argsJson) as Record<string, unknown>;
+
     const id = ++serial;
     const deferred = vm.newPromise();
     pending.set(id, deferred);
     post({ type: 'call', runId, id, name, args });
+
     return deferred.handle;
   });
 
@@ -228,6 +239,7 @@ async function evaluateAndFinish(
     if (pending.size > 0) {
       return { exitCode: 1, failure: 'Error: Await all tool calls before returning' };
     }
+
     const finRes = vm.callFunction(bindings.finishFn, vm.undefined, settled.value);
     if (finRes.error) {
       const dumped = vm.dump(finRes.error);
@@ -235,6 +247,7 @@ async function evaluateAndFinish(
       return { exitCode: 1, failure: formatError(dumped) };
     }
     finRes.value.dispose();
+
     return { exitCode: 0, failure: '' };
   } finally {
     settled.value.dispose();
@@ -251,6 +264,7 @@ function disposeSandbox(
     deferred.dispose();
   }
   pending.clear();
+
   bindings?.parseJsonFn.dispose();
   bindings?.finishFn.dispose();
   sandbox.vm.dispose();

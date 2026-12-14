@@ -30,11 +30,13 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   async function record<T>(toolName: string, fn: () => Promise<T>): Promise<T | string> {
     innerHelperCalls[toolName] = (innerHelperCalls[toolName] ?? 0) + 1;
     const t0 = performance.now();
+
     try {
       const value = await fn();
       const durationMs = Math.round(performance.now() - t0);
       currentStepToolMs += durationMs;
       toolCalls.push({ step: currentStep, toolName, durationMs, ok: true });
+
       return value;
     } catch (error) {
       const durationMs = Math.round(performance.now() - t0);
@@ -42,6 +44,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
       currentStepToolMs += durationMs;
       toolErrors++;
       toolCalls.push({ step: currentStep, toolName, durationMs, ok: false, error: message });
+
       return `Error: ${message}`;
     }
   }

@@ -69,22 +69,27 @@ function createRunJsTools(runner: QuickJsRunner, state: RunState) {
         timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
       }),
       execute: async ({ code, timeout }, { abortSignal }) => {
-        const timeoutSec = timeout && Number.isFinite(timeout) && timeout > 0 ? timeout : 60;
+        const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
+        const timeoutSec = isValidTimeout ? timeout : 60;
         const res = await runner.run(code, timeoutSec, abortSignal);
+
         state.currentStepToolMs += res.durationMs;
         for (const [k, v] of Object.entries(res.innerCalls)) {
           state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
         }
+
         const ok = res.exitCode === 0;
+        const error = ok ? undefined : `JavaScript exited with code ${res.exitCode}`;
         if (!ok) state.toolErrors++;
         state.toolCalls.push({
           step: state.currentStep,
           toolName: 'run_js',
           durationMs: res.durationMs,
           ok,
-          ...(ok ? {} : { error: `JavaScript exited with code ${res.exitCode}` }),
+          ...(error ? { error } : {}),
           innerCalls: res.innerCalls,
         });
+
         return `Exit code: ${res.exitCode}\n\n${res.output}`;
       },
     }),

@@ -72,12 +72,14 @@ export class QuickJsRunner {
     return new Promise((resolve) => {
       const finish = (exitCode: number, output: string, recycle = false) => {
         if (controller.signal.aborted) return;
+
         clearTimeout(timer);
         worker.off('message', onMessage);
         signal?.removeEventListener('abort', abort);
         this.cancel = undefined;
         controller.abort();
         if (recycle) this.stop(worker);
+
         resolve({ exitCode, output, durationMs: Math.round(performance.now() - start), innerCalls });
       };
 
@@ -90,6 +92,7 @@ export class QuickJsRunner {
 
       const onMessage = async (msg: CallMessage | DoneMessage) => {
         if (msg.runId !== runId || controller.signal.aborted) return;
+
         if (msg.type === 'done') {
           finish(msg.exitCode, msg.output, msg.exitCode === 124);
           return;
@@ -98,6 +101,7 @@ export class QuickJsRunner {
 
         const { name, id } = msg;
         innerCalls[name] = (innerCalls[name] ?? 0) + 1;
+
         try {
           const value = await this.dispatch(msg, controller.signal);
           const payload = JSON.stringify(value ?? null);
@@ -170,15 +174,18 @@ export class QuickJsRunner {
     const worker = new Worker(new URL('./worker.ts', import.meta.url), {
       env: { LANG: process.env.LANG ?? '', TZ: process.env.TZ ?? '' },
     });
+
     const lost = (reason: string) => {
       if (this.worker !== worker) return;
       this.cancel?.(reason);
       this.stop(worker);
     };
+
     worker.on('error', (err) =>
       lost(`Sandbox error: ${err instanceof Error ? err.message : String(err)}`)
     );
     worker.on('exit', (code) => lost(`Sandbox exited (code=${code})`));
+
     this.worker = worker;
     return worker;
   }
