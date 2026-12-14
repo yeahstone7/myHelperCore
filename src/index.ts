@@ -2,8 +2,8 @@ import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runAgent } from './agent.ts';
+import { ConsoleStreamConsumer } from './consumer/console.ts';
 import { requestedCalls } from './metrics.ts';
-import { ConsoleStreamConsumer } from './stream.ts';
 
 /** CLI 主入口：解析命令行参数、校验工作区目录、执行单次 Agent 会话并输出正文与统计摘要。 */
 async function main() {

@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runAgent } from '../src/agent.ts';
+import { ConsoleStreamConsumer } from '../src/consumer/console.ts';
+import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
+import type { StreamChunk } from '../src/consumer/type/consumer.ts';
+import { ConversationContext } from '../src/context/conversation.ts';
 import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';
-import { ConsoleStreamConsumer } from '../src/stream.ts';
-import type { StreamChunk } from '../src/type/stream.ts';
+import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;
@@ -334,4 +337,82 @@ test('AgentLoop does not mutate caller messages and stops cleanly at maxSteps', 
     [0, 1]
   );
   assert.equal(inputMessages.length, 1);
+});
+
+test('context, producer, and consumer layers compose cleanly through contracts without sandbox', async (t) => {
+  // 直接组合三层实现（不经过 runAgent/QuickJS），验证原材料 prepare/commit、生产循环与消费端契约完全独立
+  let round = 0;
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    const first = round++ === 0;
+    if (!first) {
+      assert.match(JSON.stringify(request.prompt.at(-1)), /pong:hello/);
+    }
+    const parts: StreamPart[] = first
+      ? [
+          { type: 'stream-start', warnings: [] },
+          { type: 'tool-call', toolName: 'ping', toolCallId: 'c1', input: '{"msg":"hello"}' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+            usage: {
+              inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 0, reasoning: 1 },
+            },
+          },
+        ]
+      : [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'all good' },
+          { type: 'text-end', id: 't1' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 2, text: 2, reasoning: 0 },
+            },
+          },
+        ];
+    return makeModelStream(parts);
+  });
+
+  const { tool } = await import('ai');
+  const { z } = await import('zod');
+
+  const context = new ConversationContext({
+    instructions: 'You are a test assistant.',
+    tools: {
+      ping: tool({
+        description: 'ping tool',
+        inputSchema: z.object({ msg: z.string() }),
+      }),
+    },
+    input: { prompt: 'say hello' },
+  });
+
+  const consumer = new ToolCallConsumer({
+    execute: ({ input }) => {
+      const { msg } = input as { msg: string };
+      return { output: `pong:${msg}`, innerCalls: { ping: 1 } };
+    },
+  });
+
+  const producer = new AiSdkAgentProducer({
+    model: localModel,
+    modelName: 'mock-model',
+    cwd: tmpdir(),
+    maxSteps: 3,
+    initialInnerHelperCalls: { ping: 0 },
+  });
+
+  const result = await producer.produce(context, consumer);
+  assert.equal(result.finalText, 'all good');
+  assert.equal(result.stepCount, 2);
+  assert.equal(result.totalToolCalls, 1);
+  assert.equal(result.innerHelperCalls.ping, 1);
+  assert.deepEqual(
+    context.getMessages().map((m) => m.role),
+    ['user', 'assistant', 'tool', 'assistant']
+  );
 });

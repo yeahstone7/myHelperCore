@@ -1,18 +1,6 @@
-import type { ModelMessage } from 'ai';
-import type { StreamConsumer } from './stream.ts';
+import type { StreamConsumer } from '../consumer/type/consumer.ts';
+import type { AgentPromptInput } from '../context/type/context.ts';
 import type { DomainToolSpec } from './tools.ts';
-
-/** Agent 运行输入：传单条文本 prompt，或直接传多轮 ModelMessage 数组（二选一）。 */
-export type AgentPromptInput =
-  | {
-      prompt: string;
-      messages?: never;
-    }
-  | {
-      /** 完整对话消息数组（支持多轮历史与多模态内容），默认不允许包含 system 角色。 */
-      messages: ModelMessage[];
-      prompt?: never;
-    };
 
 /** Agent 单次运行的配置参数。 */
 export type RunAgentOptions = AgentPromptInput & {
@@ -27,7 +15,7 @@ export type RunAgentOptions = AgentPromptInput & {
   deferDomainSchemas?: boolean;
   /** 可选：追加到系统提示词末尾的额外约束指令。 */
   extraInstructions?: string;
-  /** 可选：流式事件消费者，用于在 onChunk 回调中实时处理全部流事件。 */
+  /** 可选：外部流式事件消费者（如 ConsoleStreamConsumer），用于在流式输出期间同步展示或推送。 */
   streamConsumer?: StreamConsumer;
 };
 
@@ -88,25 +76,4 @@ export interface AgentRunResult {
   finalText: string;
   steps: StepMetric[];
   toolCalls: ToolCallMetric[];
-}
-
-/** 显式 AgentLoop 收敛后返回的最终结束原因与文本。 */
-export interface AgentLoopOutcome {
-  finalFinishReason: string;
-  finalText: string;
-}
-
-/** runAgent 内部使用的单次会话可变统计状态。 */
-export interface RunState {
-  /** 会话启动时的 performance.now() 高精度时间戳（毫秒）。 */
-  runStart: number;
-  steps: StepMetric[];
-  toolCalls: ToolCallMetric[];
-  innerHelperCalls: Record<string, number>;
-  currentStep: number;
-  /** 当前轮次开始时的 performance.now() 时间戳（毫秒）。 */
-  stepStartMs: number;
-  /** 当前轮次内已累计的工具执行耗时（毫秒），每轮开始时清零。 */
-  currentStepToolMs: number;
-  toolErrors: number;
 }
