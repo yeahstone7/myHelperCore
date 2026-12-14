@@ -1,7 +1,7 @@
 import { CompositeStreamConsumer } from './consumer/composite.ts';
 import { ToolCallConsumer } from './consumer/tool-call.ts';
 import type { StreamConsumer, ToolCallInvocation, ToolExecutionOutcome } from './consumer/type/consumer.ts';
-import { createQuickJsContext, runJsInputSchema } from './context/quickjs.ts';
+import { createCodeModeContext, runJsInputSchema } from './context/code-mode.ts';
 import { localModel, OMLX_MODEL } from './model.ts';
 import { AiSdkAgentProducer } from './producer/agent-loop.ts';
 import { QuickJsRunner } from './sandbox/runner.ts';
@@ -10,14 +10,14 @@ import type { AgentRunResult, RunAgentOptions } from './type/agent.ts';
 /**
  * 主函数：装配三层模块（原材料 context / 生产 producer / 消费 consumer）启动一次 QuickJS 沙箱会话，
  * 并在结束或异常时自动冲刷消费端与回收 Worker。
- * 主流程：createQuickJsContext -> createConsumer -> AiSdkAgentProducer.produce -> flush & runner.close。
+ * 主流程：createCodeModeContext -> createConsumer -> AiSdkAgentProducer.produce -> flush & runner.close。
  */
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer } = options;
   const runner = new QuickJsRunner(cwd, options.extraTools);
 
   // 1. 原材料层：准备系统指令、run_js Schema 与初始对话历史
-  const context = createQuickJsContext(options);
+  const context = createCodeModeContext(options);
 
   // 2. 消费层：组装工具执行消费者与可选外部展示消费者
   const consumer = createConsumer(runner, streamConsumer);

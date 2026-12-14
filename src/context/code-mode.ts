@@ -3,10 +3,10 @@ import { z } from 'zod';
 import type { RunAgentOptions } from '../type/agent.ts';
 import { ConversationContext } from './conversation.ts';
 
-/** 构造 QuickJS 单工具模式所需的原材料上下文（系统提示词、run_js Schema 与初始消息历史）。 */
-export function createQuickJsContext(options: RunAgentOptions): ConversationContext {
+/** 构造 Code-Mode（单工具 `run_js`）模式所需的原材料上下文：系统提示词、工具 Schema 与初始消息历史。 */
+export function createCodeModeContext(options: RunAgentOptions): ConversationContext {
   return new ConversationContext({
-    instructions: buildQuickJsSystemPrompt(options),
+    instructions: buildCodeModeSystemPrompt(options),
     tools: createRunJsToolSchema(),
     input: options,
   });
@@ -23,8 +23,8 @@ function createRunJsToolSchema(): ToolSet {
   };
 }
 
-/** 拼装 QuickJS 模式系统提示词：声明唯一工具 run_js、沙箱内全局接口、调度与质量规则及可选领域工具说明。 */
-function buildQuickJsSystemPrompt(options: RunAgentOptions): string {
+/** 拼装 Code-Mode 系统提示词：声明唯一工具 run_js、沙箱内全局接口、调度与质量规则及可选领域工具说明。 */
+function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
   const { cwd, extraTools = [], deferDomainSchemas, extraInstructions } = options;
   const sections = [
     'You are a coding assistant running inside myHelper.',
