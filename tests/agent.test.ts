@@ -274,6 +274,10 @@ test('ConsoleStreamConsumer streams text to stdout and all process events to std
   assert.equal(result.finalText, 'answer: 42');
   assert.equal(consoleConsumer.hasTextOutput, true);
   assert.equal(flushed, true);
+  assert.deepEqual(
+    result.steps.map((s) => s.stepNumber),
+    [0, 1]
+  );
   assert.equal(out, 'answer: 42\n');
   assert.match(err, /\[stream\] start/);
   assert.match(err, /\[step 1\] start/);
@@ -284,8 +288,50 @@ test('ConsoleStreamConsumer streams text to stdout and all process events to std
   assert.match(err, /\[text\]/);
   assert.match(err, /\[step 2\] finish reason=stop/);
   assert.match(err, /\[stream\] finish reason=stop/);
+  assert.ok(seenTypes.indexOf('tool-call') < seenTypes.indexOf('tool-result'));
+  assert.ok(seenTypes.indexOf('tool-result') < seenTypes.indexOf('finish-step'));
   assert.ok(seenTypes.includes('reasoning-delta'));
   assert.ok(seenTypes.includes('tool-input-delta'));
-  assert.ok(seenTypes.includes('tool-result'));
   assert.ok(seenTypes.includes('text-delta'));
+});
+
+test('AgentLoop does not mutate caller messages and stops cleanly at maxSteps', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-loop-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  // 模拟每轮都持续触发 run_js，验证显式 AgentLoop 严格在 maxSteps 处终止且不篡改调用方入参数组
+  let calls = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    calls++;
+    return makeModelStream([
+      { type: 'stream-start', warnings: [] },
+      {
+        type: 'tool-call',
+        toolName: 'run_js',
+        toolCallId: `call-${calls}`,
+        input: JSON.stringify({ code: `return ${calls}` }),
+      },
+      {
+        type: 'finish',
+        finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+        usage: {
+          inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 2, text: 0, reasoning: 2 },
+        },
+      },
+    ]);
+  });
+
+  const inputMessages = [{ role: 'user' as const, content: 'keep running' }];
+  const result = await runAgent({ cwd, messages: inputMessages, maxSteps: 2 });
+
+  assert.equal(calls, 2);
+  assert.equal(result.stepCount, 2);
+  assert.equal(result.totalToolCalls, 2);
+  assert.equal(result.finalFinishReason, 'tool-calls');
+  assert.deepEqual(
+    result.steps.map((s) => s.stepNumber),
+    [0, 1]
+  );
+  assert.equal(inputMessages.length, 1);
 });

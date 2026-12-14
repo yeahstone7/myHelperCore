@@ -1,54 +1,38 @@
-import { stepCountIs, streamText, tool, type ModelMessage, type StepResult, type ToolSet } from 'ai';
+import { tool, type ModelMessage, type StepResult, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { localModel, OMLX_MODEL } from './model.ts';
 import { QuickJsRunner } from './sandbox/runner.ts';
-import type { AgentRunResult, RunAgentOptions, RunState } from './type/agent.ts';
+import { CompositeStreamConsumer, streamModelStep, ToolCallConsumer } from './stream.ts';
+import type { AgentLoopOutcome, AgentRunResult, RunAgentOptions, RunState } from './type/agent.ts';
+import type { StreamConsumer, ToolCallInvocation } from './type/stream.ts';
 
 /**
- * 主函数：启动一次完整的 QuickJS 沙箱 Agent 会话并汇总结果，结束时自动释放 Worker。
- * 主流程：createRunState -> createRunJsTools -> buildSystemPrompt -> streamText(onChunk / recordStepEnd) -> buildRunResult。
+ * 主函数：启动一次完整的 QuickJS 沙箱 Agent 会话并汇总结果，结束时自动冲刷消费端并释放 Worker。
+ * 主流程：createRunState -> createRunJsToolSchema -> buildSystemPrompt -> runAgentLoop(streamModelStep / executeRunJsCall / recordStepEnd) -> buildRunResult。
  */
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer } = options;
-  const initialMessages: ModelMessage[] =
-    options.messages !== undefined ? options.messages : [{ role: 'user', content: options.prompt }];
+  const messages: ModelMessage[] =
+    options.messages !== undefined ? [...options.messages] : [{ role: 'user', content: options.prompt }];
   const runner = new QuickJsRunner(cwd, options.extraTools);
   const state = createRunState();
-  const tools = createRunJsTools(runner, state);
+  const tools = createRunJsToolSchema();
+  const instructions = buildSystemPrompt(options);
 
-  // 启动流式多轮推理循环，在 onChunk 中转交 StreamConsumer 消费，结束或异常时均冲刷并释放 Worker
+  // 运行自建显式 AgentLoop，结束或异常时均保证冲刷流消费者并回收 Worker
   try {
-    let streamError: unknown;
-    const result = streamText({
-      model: localModel,
-      instructions: buildSystemPrompt(options),
-      messages: initialMessages,
+    const { finalFinishReason, finalText } = await runAgentLoop(
+      messages,
+      instructions,
       tools,
-      stopWhen: stepCountIs(maxSteps),
-      onChunk: streamConsumer ? ({ chunk }) => streamConsumer.consume(chunk) : undefined,
-      // 记录首个真实流错误，避免 streamText 以泛化的 NoOutputGeneratedError 掩盖根因
-      onError: ({ error }) => {
-        streamError ??= error;
-      },
-      onStepStart: ({ stepNumber }) => {
-        state.currentStep = stepNumber;
-        state.stepStartMs = performance.now();
-        state.currentStepToolMs = 0;
-      },
-      onStepEnd: (event) => {
-        recordStepEnd(event, state, verbose);
-      },
-    });
+      runner,
+      state,
+      maxSteps,
+      verbose,
+      streamConsumer
+    );
 
-    // 主动驱动整条流消费完（保证全部 onChunk 回调执行完毕），再提取最终收敛原因与文本
-    await result.consumeStream();
-    try {
-      const [finalFinishReason, finalText] = await Promise.all([result.finishReason, result.text]);
-      if (streamError !== undefined) throw streamError;
-      return buildRunResult(cwd, state, finalFinishReason, finalText);
-    } catch (error) {
-      throw streamError ?? error;
-    }
+    return buildRunResult(cwd, state, finalFinishReason, finalText);
   } finally {
     await streamConsumer?.flush?.();
     await runner.close();
@@ -76,43 +60,13 @@ function createRunState(): RunState {
   };
 }
 
-/** 构造暴露给大模型的唯一工具 `run_js`，将脚本交由 QuickJsRunner 执行并累加统计。 */
-function createRunJsTools(runner: QuickJsRunner, state: RunState) {
+/** 构造暴露给大模型的唯一工具 `run_js` 声明（仅声明 Schema，不挂 execute，由 ToolCallConsumer 统一消费执行）。 */
+function createRunJsToolSchema(): ToolSet {
   return {
     run_js: tool({
       description:
         'Run an async JavaScript function body in a fresh QuickJS WASM sandbox. Use await tools.read/write/edit/bash, then return a value or log output.',
-      inputSchema: z.object({
-        code: z.string().describe('JavaScript source code to execute'),
-        timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
-      }),
-      execute: async ({ code, timeout }, { abortSignal }) => {
-        // 校验超时参数（非法值回退 60s）并提交脚本到沙箱执行
-        const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
-        const timeoutSec = isValidTimeout ? timeout : 60;
-        const res = await runner.run(code, timeoutSec, abortSignal);
-
-        // 累加单轮耗时与沙箱内部工具调用计数
-        state.currentStepToolMs += res.durationMs;
-        for (const [k, v] of Object.entries(res.innerCalls)) {
-          state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
-        }
-
-        // 记录本次 run_js 顶层调用明细与失败数
-        const ok = res.exitCode === 0;
-        const error = ok ? undefined : `JavaScript exited with code ${res.exitCode}`;
-        if (!ok) state.toolErrors++;
-        state.toolCalls.push({
-          step: state.currentStep,
-          toolName: 'run_js',
-          durationMs: res.durationMs,
-          ok,
-          ...(error ? { error } : {}),
-          innerCalls: res.innerCalls,
-        });
-
-        return `Exit code: ${res.exitCode}\n\n${res.output}`;
-      },
+      inputSchema: runJsInputSchema,
     }),
   };
 }
@@ -171,8 +125,111 @@ function buildSystemPrompt(options: RunAgentOptions): string {
   return sections.join('\n');
 }
 
+/**
+ * 显式 AgentLoop：每轮驱动一次单步模型 Producer，将所有产出统一交给 Consumer（展示 + 工具执行）消费，
+ * 收齐本轮工具结果后写回消息历史，直至模型不再请求工具或达到 maxSteps 上限。
+ */
+async function runAgentLoop(
+  messages: ModelMessage[],
+  instructions: string,
+  tools: ToolSet,
+  runner: QuickJsRunner,
+  state: RunState,
+  maxSteps: number,
+  verbose: boolean,
+  observer?: StreamConsumer
+): Promise<AgentLoopOutcome> {
+  // 组装统一消费链路：先交外部观察者打印，再交 ToolCallConsumer 消费并执行合法 tool-call
+  const toolConsumer = new ToolCallConsumer({
+    execute: (call) => executeRunJsCall(call, runner, state),
+    observer,
+    mode: 'sequential',
+  });
+  const consumer: StreamConsumer = observer
+    ? new CompositeStreamConsumer([observer, toolConsumer])
+    : toolConsumer;
+
+  let finalFinishReason = 'other';
+  let finalText = '';
+
+  for (let step = 0; step < maxSteps; step++) {
+    state.currentStep = step;
+    state.stepStartMs = performance.now();
+    state.currentStepToolMs = 0;
+
+    // 1. 驱动单步模型 Producer，流式输出实时流经组合 Consumer（打印 + 执行工具）
+    const output = await streamModelStep({
+      model: localModel,
+      instructions,
+      messages,
+      tools,
+      consumer,
+    });
+
+    // 2. 收齐本轮工具执行结果并记录单轮耗时与 Token 指标
+    const toolResults = await toolConsumer.drainResults();
+    recordStepEnd(step, output.step, state, verbose);
+    finalFinishReason = output.finishReason;
+    finalText = output.text;
+
+    // 3. 若本轮无任何工具调用尝试，说明模型已自然收敛，退出主循环
+    if (output.step.toolCalls.length === 0) break;
+
+    // 4. 将本轮 assistant 回复与工具结果写回对话历史，进入下一轮推理
+    messages.push(...output.responseMessages);
+    if (toolResults.length > 0) {
+      messages.push({ role: 'tool', content: toolResults });
+    }
+  }
+
+  return { finalFinishReason, finalText };
+}
+
+/** 执行单次 `run_js` 工具调用，交由 QuickJsRunner 运行脚本并累加耗时、内部工具分布与失败数。 */
+async function executeRunJsCall(
+  call: ToolCallInvocation,
+  runner: QuickJsRunner,
+  state: RunState
+): Promise<string> {
+  if (call.toolName !== 'run_js') {
+    throw new Error(`Unexpected tool: ${call.toolName}`);
+  }
+
+  // 解析参数、校验超时（非法值回退 60s）并提交脚本到沙箱执行
+  const { code, timeout } = runJsInputSchema.parse(call.input);
+  const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
+  const timeoutSec = isValidTimeout ? timeout : 60;
+  const res = await runner.run(code, timeoutSec);
+
+  // 累加单轮耗时与沙箱内部工具调用计数
+  state.currentStepToolMs += res.durationMs;
+  for (const [k, v] of Object.entries(res.innerCalls)) {
+    state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
+  }
+
+  // 记录本次 run_js 顶层调用明细与失败数
+  const ok = res.exitCode === 0;
+  const error = ok ? undefined : `JavaScript exited with code ${res.exitCode}`;
+  if (!ok) state.toolErrors++;
+  state.toolCalls.push({
+    step: state.currentStep,
+    toolName: 'run_js',
+    durationMs: res.durationMs,
+    ok,
+    ...(error ? { error } : {}),
+    innerCalls: res.innerCalls,
+  });
+
+  return `Exit code: ${res.exitCode}\n\n${res.output}`;
+}
+
 /** 记录单轮推理结束后的耗时与 Token 指标，并在开启 verbose 时打印进度。 */
-function recordStepEnd(event: StepResult<ToolSet>, state: RunState, verbose: boolean) {
+function recordStepEnd(
+  stepNumber: number,
+  event: StepResult<ToolSet>,
+  state: RunState,
+  verbose: boolean
+) {
   // 拆分本轮 LLM 推理耗时与工具执行耗时，并提取各类 Token 明细
   const wallMs = Math.round(performance.now() - state.stepStartMs);
   const toolExecMs = state.currentStepToolMs;
@@ -185,7 +242,7 @@ function recordStepEnd(event: StepResult<ToolSet>, state: RunState, verbose: boo
   const toolNames = event.toolCalls.map((tc) => tc.toolName);
 
   state.steps.push({
-    stepNumber: event.stepNumber,
+    stepNumber,
     wallMs,
     toolExecMs,
     llmMs,
@@ -201,7 +258,7 @@ function recordStepEnd(event: StepResult<ToolSet>, state: RunState, verbose: boo
 
   if (verbose) {
     console.error(
-      `[step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
+      `[step ${stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
     );
   }
 }
@@ -245,3 +302,9 @@ function buildRunResult(
     toolCalls: state.toolCalls,
   };
 }
+
+/** run_js 工具的入参校验 Schema（供模型声明与消费端校验复用）。 */
+const runJsInputSchema = z.object({
+  code: z.string().describe('JavaScript source code to execute'),
+  timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
+});

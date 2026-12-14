@@ -90,6 +90,12 @@ export interface AgentRunResult {
   toolCalls: ToolCallMetric[];
 }
 
+/** 显式 AgentLoop 收敛后返回的最终结束原因与文本。 */
+export interface AgentLoopOutcome {
+  finalFinishReason: string;
+  finalText: string;
+}
+
 /** runAgent 内部使用的单次会话可变统计状态。 */
 export interface RunState {
   /** 会话启动时的 performance.now() 高精度时间戳（毫秒）。 */
