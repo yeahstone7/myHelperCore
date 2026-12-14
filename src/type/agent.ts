@@ -1,9 +1,22 @@
+import type { ModelMessage } from 'ai';
+import type { StreamConsumer } from './stream.ts';
 import type { DomainToolSpec } from './tools.ts';
 
+/** Agent 运行输入：传单条文本 prompt，或直接传多轮 ModelMessage 数组（二选一）。 */
+export type AgentPromptInput =
+  | {
+      prompt: string;
+      messages?: never;
+    }
+  | {
+      /** 完整对话消息数组（支持多轮历史与多模态内容），默认不允许包含 system 角色。 */
+      messages: ModelMessage[];
+      prompt?: never;
+    };
+
 /** Agent 单次运行的配置参数。 */
-export interface RunAgentOptions {
+export type RunAgentOptions = AgentPromptInput & {
   cwd: string;
-  prompt: string;
   /** 允许的最大 LLM 推理轮次，默认 40。 */
   maxSteps?: number;
   /** 是否在每轮结束后向 stderr 打印耗时与 Token 进度日志。 */
@@ -14,7 +27,9 @@ export interface RunAgentOptions {
   deferDomainSchemas?: boolean;
   /** 可选：追加到系统提示词末尾的额外约束指令。 */
   extraInstructions?: string;
-}
+  /** 可选：流式事件消费者，用于在 onChunk 回调中实时处理全部流事件。 */
+  streamConsumer?: StreamConsumer;
+};
 
 /** 单次顶层工具调用的执行指标记录。 */
 export interface ToolCallMetric {

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runAgent } from './agent.ts';
 import { requestedCalls } from './metrics.ts';
+import { ConsoleStreamConsumer } from './stream.ts';
 
 /** CLI 主入口：解析命令行参数、校验工作区目录、执行单次 Agent 会话并输出正文与统计摘要。 */
 async function main() {
@@ -28,9 +29,17 @@ async function main() {
   const cwd = resolve(values.cwd);
   if (!(await stat(cwd)).isDirectory()) throw new Error('Expected a workspace directory');
 
-  // 执行单次会话：正文输出到 stdout，统计摘要输出到 stderr，未正常收敛时置非零退出码
-  const run = await runAgent({ cwd, prompt: positionals.join(' '), verbose: values.verbose });
-  console.log(run.finalText);
+  // 执行流式会话：由 ConsoleStreamConsumer 实时输出全部事件（正文走 stdout，其余走 stderr），最后补打统计摘要
+  const consumer = new ConsoleStreamConsumer();
+  const run = await runAgent({
+    cwd,
+    prompt: positionals.join(' '),
+    verbose: values.verbose,
+    streamConsumer: consumer,
+  });
+  if (!consumer.hasTextOutput && run.finalText) {
+    console.log(run.finalText);
+  }
   console.error(
     `[myHelper] ${run.stepCount} rounds, ${requestedCalls(run)} attempts, ${run.totalToolCalls} executed, ${run.totalTokens} tokens, ${(run.wallTimeMs / 1000).toFixed(2)}s, finish=${run.finalFinishReason}`
   );

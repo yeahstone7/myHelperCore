@@ -6,6 +6,23 @@ import { test } from 'node:test';
 import { runAgent } from '../src/agent.ts';
 import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';
+import { ConsoleStreamConsumer } from '../src/stream.ts';
+import type { StreamChunk } from '../src/type/stream.ts';
+
+type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
+type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;
+
+/** 将数组形式的模型流分片包装为 ReadableStream，供 mock localModel.doStream 使用。 */
+function makeModelStream(parts: StreamPart[]): DoStreamResult {
+  return {
+    stream: new ReadableStream<StreamPart>({
+      start(controller) {
+        for (const part of parts) controller.enqueue(part);
+        controller.close();
+      },
+    }),
+  };
+}
 
 test('run_js registers one tool and passes nested QuickJS results through the SDK', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'myhelper-agent-'));
@@ -14,8 +31,8 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
   const code = 'const [t] = await tools.list({query:"echo"}); return await tools.call(t.name,{x:7})';
   let round = 0;
 
-  // 模拟两轮模型响应：第 1 轮触发 run_js 并验证延迟 Schema 未泄露，第 2 轮校验回传结果后收敛
-  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+  // 模拟两轮流式模型响应：第 1 轮触发 run_js 并验证延迟 Schema 未泄露，第 2 轮校验回传结果后收敛
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     assert.deepEqual(
       request.tools?.map((tool) => tool.name),
       ['run_js']
@@ -27,17 +44,35 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
       assert.match(JSON.stringify(request.prompt.at(-1)), /message-7/);
     }
     const reason = first ? 'tool-calls' : 'stop';
-    return {
-      content: first
-        ? [{ type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: JSON.stringify({ code }) }]
-        : [{ type: 'text', text: 'done' }],
-      finishReason: { unified: reason, raw: reason },
-      warnings: [],
-      usage: {
-        inputTokens: { total: 5, noCache: 3, cacheRead: 2, cacheWrite: 0 },
-        outputTokens: { total: 3, text: 2, reasoning: 1 },
-      },
-    };
+    const parts: StreamPart[] = first
+      ? [
+          { type: 'stream-start', warnings: [] },
+          { type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: JSON.stringify({ code }) },
+          {
+            type: 'finish',
+            finishReason: { unified: reason, raw: reason },
+            usage: {
+              inputTokens: { total: 5, noCache: 3, cacheRead: 2, cacheWrite: 0 },
+              outputTokens: { total: 3, text: 2, reasoning: 1 },
+            },
+          },
+        ]
+      : [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 'txt-1' },
+          { type: 'text-delta', id: 'txt-1', delta: 'do' },
+          { type: 'text-delta', id: 'txt-1', delta: 'ne' },
+          { type: 'text-end', id: 'txt-1' },
+          {
+            type: 'finish',
+            finishReason: { unified: reason, raw: reason },
+            usage: {
+              inputTokens: { total: 5, noCache: 3, cacheRead: 2, cacheWrite: 0 },
+              outputTokens: { total: 3, text: 2, reasoning: 1 },
+            },
+          },
+        ];
+    return makeModelStream(parts);
   });
 
   // 运行会话并校验轮次、顶层/内部工具调用计数与 Token 汇总
@@ -69,24 +104,188 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
 test('a direct call to a JS helper is counted as an attempt, never executed by the SDK', async (t) => {
   // 模拟模型误将内部辅助名 tools.read 当作顶层工具调用，验证仅计入尝试次数而不实际执行
   let first = true;
-  t.mock.method(localModel, 'doGenerate', async () => {
+  t.mock.method(localModel, 'doStream', async () => {
     const toolCall = first;
     first = false;
-    return {
-      content: toolCall
-        ? [{ type: 'tool-call', toolName: 'tools.read', toolCallId: 'bad', input: '{"path":"unknown"}' }]
-        : [{ type: 'text', text: 'finished' }],
-      finishReason: { unified: toolCall ? 'tool-calls' : 'stop', raw: 'test' },
-      warnings: [],
-      usage: {
-        inputTokens: { total: 2, noCache: 2, cacheRead: 0, cacheWrite: 0 },
-        outputTokens: { total: 1, text: 1, reasoning: 0 },
-      },
-    };
+    const parts: StreamPart[] = toolCall
+      ? [
+          { type: 'stream-start', warnings: [] },
+          { type: 'tool-call', toolName: 'tools.read', toolCallId: 'bad', input: '{"path":"unknown"}' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'tool-calls', raw: 'test' },
+            usage: {
+              inputTokens: { total: 2, noCache: 2, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+          },
+        ]
+      : [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 'txt-1' },
+          { type: 'text-delta', id: 'txt-1', delta: 'finished' },
+          { type: 'text-end', id: 'txt-1' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'stop', raw: 'test' },
+            usage: {
+              inputTokens: { total: 2, noCache: 2, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+          },
+        ];
+    return makeModelStream(parts);
   });
 
   const result = await runAgent({ cwd: tmpdir(), prompt: 'Invalid call test', maxSteps: 2 });
   assert.equal(result.totalToolCalls, 0);
   assert.equal(result.innerHelperCalls.read, 0);
   assert.equal(requestedCalls(result), 1);
+});
+
+test('messages input passes multi-turn history alongside instructions and rejects embedded system role', async (t) => {
+  // 校验直接传入多轮 messages 时，instructions 作为首条 system 发送，历史消息按序透传
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    assert.deepEqual(
+      request.prompt.map((m) => m.role),
+      ['system', 'user', 'assistant', 'user']
+    );
+    assert.match(JSON.stringify(request.prompt[0]), /<cwd>/);
+    assert.match(JSON.stringify(request.prompt[1]), /first question/);
+    assert.match(JSON.stringify(request.prompt[3]), /follow up/);
+    return makeModelStream([
+      { type: 'stream-start', warnings: [] },
+      { type: 'text-start', id: 'txt-1' },
+      { type: 'text-delta', id: 'txt-1', delta: 'ok' },
+      { type: 'text-end', id: 'txt-1' },
+      {
+        type: 'finish',
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 4, noCache: 4, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 1, text: 1, reasoning: 0 },
+        },
+      },
+    ]);
+  });
+
+  const result = await runAgent({
+    cwd: tmpdir(),
+    maxSteps: 1,
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'follow up' },
+    ],
+  });
+  assert.equal(result.finalText, 'ok');
+  assert.equal(result.stepCount, 1);
+
+  // 校验默认 allowSystemInMessages=false 会拦截混入 messages 的 system 角色
+  await assert.rejects(
+    runAgent({
+      cwd: tmpdir(),
+      maxSteps: 1,
+      messages: [
+        { role: 'system', content: 'override' },
+        { role: 'user', content: 'hi' },
+      ],
+    }),
+    /System messages are not allowed/
+  );
+});
+
+test('ConsoleStreamConsumer streams text to stdout and all process events to stderr via onChunk', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-stream-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const code = 'return 42';
+  const inputJson = JSON.stringify({ code });
+  let round = 0;
+
+  // 模拟包含思考增量、工具入参增量、工具调用与正文增量的完整两轮流式响应
+  t.mock.method(localModel, 'doStream', async () => {
+    const first = round++ === 0;
+    const parts: StreamPart[] = first
+      ? [
+          { type: 'stream-start', warnings: [] },
+          { type: 'reasoning-start', id: 'r-1' },
+          { type: 'reasoning-delta', id: 'r-1', delta: 'think ' },
+          { type: 'reasoning-delta', id: 'r-1', delta: 'hard' },
+          { type: 'reasoning-end', id: 'r-1' },
+          { type: 'tool-input-start', id: 'call-1', toolName: 'run_js' },
+          { type: 'tool-input-delta', id: 'call-1', delta: inputJson.slice(0, 8) },
+          { type: 'tool-input-delta', id: 'call-1', delta: inputJson.slice(8) },
+          { type: 'tool-input-end', id: 'call-1' },
+          { type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: inputJson },
+          {
+            type: 'finish',
+            finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+            usage: {
+              inputTokens: { total: 4, noCache: 4, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 2, text: 0, reasoning: 2 },
+            },
+          },
+        ]
+      : [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 't-1' },
+          { type: 'text-delta', id: 't-1', delta: 'answer: ' },
+          { type: 'text-delta', id: 't-1', delta: '42' },
+          { type: 'text-end', id: 't-1' },
+          {
+            type: 'finish',
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 6, noCache: 6, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 2, text: 2, reasoning: 0 },
+            },
+          },
+        ];
+    return makeModelStream(parts);
+  });
+
+  // 同时验证 ConsoleStreamConsumer 的 stdout/stderr 分流与自定义 StreamConsumer 接口适配
+  let out = '';
+  let err = '';
+  const seenTypes: string[] = [];
+  let flushed = false;
+  const consoleConsumer = new ConsoleStreamConsumer({
+    stdout: { write: (s) => (out += s) },
+    stderr: { write: (s) => (err += s) },
+  });
+
+  const result = await runAgent({
+    cwd,
+    prompt: 'Compute 42',
+    maxSteps: 2,
+    streamConsumer: {
+      consume(chunk: StreamChunk) {
+        seenTypes.push(chunk.type);
+        consoleConsumer.consume(chunk);
+      },
+      flush() {
+        flushed = true;
+        consoleConsumer.flush();
+      },
+    },
+  });
+
+  assert.equal(result.finalText, 'answer: 42');
+  assert.equal(consoleConsumer.hasTextOutput, true);
+  assert.equal(flushed, true);
+  assert.equal(out, 'answer: 42\n');
+  assert.match(err, /\[stream\] start/);
+  assert.match(err, /\[step 1\] start/);
+  assert.match(err, /\[reasoning\]\nthink hard\n/);
+  assert.match(err, /\[tool-input:run_js\] \{"code":"return 42"\}\n/);
+  assert.match(err, /\[tool-call\] run_js/);
+  assert.match(err, /\[tool-result\] run_js => Exit code: 0/);
+  assert.match(err, /\[text\]/);
+  assert.match(err, /\[step 2\] finish reason=stop/);
+  assert.match(err, /\[stream\] finish reason=stop/);
+  assert.ok(seenTypes.includes('reasoning-delta'));
+  assert.ok(seenTypes.includes('tool-input-delta'));
+  assert.ok(seenTypes.includes('tool-result'));
+  assert.ok(seenTypes.includes('text-delta'));
 });

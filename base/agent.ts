@@ -1,4 +1,4 @@
-import { generateText, jsonSchema, stepCountIs, tool, type ToolSet } from 'ai';
+import { jsonSchema, stepCountIs, streamText, tool, type ModelMessage, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
@@ -9,7 +9,9 @@ import type { AgentRunResult, RunAgentOptions, StepMetric, ToolCallMetric } from
  * 输出与 QuickJS 版一致的指标结构用于 A/B 对比。
  */
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
-  const { cwd, prompt, maxSteps = 40, verbose = false, extraTools = [] } = options;
+  const { cwd, maxSteps = 40, verbose = false, extraTools = [], streamConsumer } = options;
+  const initialMessages: ModelMessage[] =
+    options.messages !== undefined ? options.messages : [{ role: 'user', content: options.prompt }];
 
   // 初始化单次对照会话的耗时、轮次与工具调用统计状态
   const runStart = performance.now();
@@ -52,52 +54,71 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
 
   const tools = createBaseToolSet(cwd, extraTools, record);
 
-  // 启动多轮推理循环，按轮次采集 LLM/工具耗时与 Token 明细
-  const result = await generateText({
-    model: localModel,
-    system: buildBaseSystemPrompt(options),
-    prompt,
-    tools,
-    stopWhen: stepCountIs(maxSteps),
-    onStepStart: ({ stepNumber }) => {
-      currentStep = stepNumber;
-      stepStartMs = performance.now();
-      currentStepToolMs = 0;
-    },
-    onStepFinish: (event) => {
-      // 拆分本轮 LLM 推理耗时与工具耗时，并提取各类 Token 明细
-      const wallMs = Math.round(performance.now() - stepStartMs);
-      const toolExecMs = currentStepToolMs;
-      const llmMs = Math.max(0, wallMs - toolExecMs);
-      const inputTokens = event.usage.inputTokens ?? 0;
-      const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
-      const outputTokens = event.usage.outputTokens ?? 0;
-      const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
-      const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
-      const toolNames = event.toolCalls.map((tc) => tc.toolName);
+  // 启动流式多轮推理循环，按轮次采集 LLM/工具耗时与 Token 明细，并按需在 onChunk 消费流事件
+  let finalFinishReason: string;
+  let finalText: string;
+  try {
+    let streamError: unknown;
+    const result = streamText({
+      model: localModel,
+      instructions: buildBaseSystemPrompt(options),
+      messages: initialMessages,
+      tools,
+      stopWhen: stepCountIs(maxSteps),
+      onChunk: streamConsumer ? ({ chunk }) => streamConsumer.consume(chunk) : undefined,
+      onError: ({ error }) => {
+        streamError ??= error;
+      },
+      onStepStart: ({ stepNumber }) => {
+        currentStep = stepNumber;
+        stepStartMs = performance.now();
+        currentStepToolMs = 0;
+      },
+      onStepEnd: (event) => {
+        // 拆分本轮 LLM 推理耗时与工具耗时，并提取各类 Token 明细
+        const wallMs = Math.round(performance.now() - stepStartMs);
+        const toolExecMs = currentStepToolMs;
+        const llmMs = Math.max(0, wallMs - toolExecMs);
+        const inputTokens = event.usage.inputTokens ?? 0;
+        const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
+        const outputTokens = event.usage.outputTokens ?? 0;
+        const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
+        const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
+        const toolNames = event.toolCalls.map((tc) => tc.toolName);
 
-      steps.push({
-        stepNumber: event.stepNumber,
-        wallMs,
-        toolExecMs,
-        llmMs,
-        finishReason: event.finishReason,
-        inputTokens,
-        cacheReadTokens,
-        outputTokens,
-        reasoningTokens,
-        textTokens,
-        toolCalls: event.toolCalls.length,
-        toolNames,
-      });
+        steps.push({
+          stepNumber: event.stepNumber,
+          wallMs,
+          toolExecMs,
+          llmMs,
+          finishReason: event.finishReason,
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          reasoningTokens,
+          textTokens,
+          toolCalls: event.toolCalls.length,
+          toolNames,
+        });
 
-      if (verbose) {
-        console.error(
-          `[base step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
-        );
-      }
-    },
-  });
+        if (verbose) {
+          console.error(
+            `[base step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
+          );
+        }
+      },
+    });
+
+    await result.consumeStream();
+    try {
+      [finalFinishReason, finalText] = await Promise.all([result.finishReason, result.text]);
+      if (streamError !== undefined) throw streamError;
+    } catch (error) {
+      throw streamError ?? error;
+    }
+  } finally {
+    await streamConsumer?.flush?.();
+  }
 
   // 跨轮次汇总耗时与 Token 用量，组装与 QuickJS 版对齐的结果结构
   const wallTimeMs = Math.round(performance.now() - runStart);
@@ -125,8 +146,8 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     reasoningTokens,
     textTokens,
     totalTokens: inputTokens + outputTokens,
-    finalFinishReason: result.finishReason,
-    finalText: result.text,
+    finalFinishReason,
+    finalText,
     steps,
     toolCalls,
   };

@@ -1,4 +1,4 @@
-import { generateText, stepCountIs, tool, type StepResult, type ToolSet } from 'ai';
+import { stepCountIs, streamText, tool, type ModelMessage, type StepResult, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { localModel, OMLX_MODEL } from './model.ts';
 import { QuickJsRunner } from './sandbox/runner.ts';
@@ -6,34 +6,51 @@ import type { AgentRunResult, RunAgentOptions, RunState } from './type/agent.ts'
 
 /**
  * 主函数：启动一次完整的 QuickJS 沙箱 Agent 会话并汇总结果，结束时自动释放 Worker。
- * 主流程：createRunState -> createRunJsTools -> buildSystemPrompt -> generateText(recordStepFinish) -> buildRunResult。
+ * 主流程：createRunState -> createRunJsTools -> buildSystemPrompt -> streamText(onChunk / recordStepEnd) -> buildRunResult。
  */
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
-  const { cwd, prompt, maxSteps = 40, verbose = false } = options;
+  const { cwd, maxSteps = 40, verbose = false, streamConsumer } = options;
+  const initialMessages: ModelMessage[] =
+    options.messages !== undefined ? options.messages : [{ role: 'user', content: options.prompt }];
   const runner = new QuickJsRunner(cwd, options.extraTools);
   const state = createRunState();
   const tools = createRunJsTools(runner, state);
 
-  // 启动多轮推理循环并按轮次采集指标，结束或异常时均自动释放 Worker
+  // 启动流式多轮推理循环，在 onChunk 中转交 StreamConsumer 消费，结束或异常时均冲刷并释放 Worker
   try {
-    const result = await generateText({
+    let streamError: unknown;
+    const result = streamText({
       model: localModel,
-      system: buildSystemPrompt(options),
-      prompt,
+      instructions: buildSystemPrompt(options),
+      messages: initialMessages,
       tools,
       stopWhen: stepCountIs(maxSteps),
+      onChunk: streamConsumer ? ({ chunk }) => streamConsumer.consume(chunk) : undefined,
+      // 记录首个真实流错误，避免 streamText 以泛化的 NoOutputGeneratedError 掩盖根因
+      onError: ({ error }) => {
+        streamError ??= error;
+      },
       onStepStart: ({ stepNumber }) => {
         state.currentStep = stepNumber;
         state.stepStartMs = performance.now();
         state.currentStepToolMs = 0;
       },
-      onStepFinish: (event) => {
-        recordStepFinish(event, state, verbose);
+      onStepEnd: (event) => {
+        recordStepEnd(event, state, verbose);
       },
     });
 
-    return buildRunResult(cwd, state, result.finishReason, result.text);
+    // 主动驱动整条流消费完（保证全部 onChunk 回调执行完毕），再提取最终收敛原因与文本
+    await result.consumeStream();
+    try {
+      const [finalFinishReason, finalText] = await Promise.all([result.finishReason, result.text]);
+      if (streamError !== undefined) throw streamError;
+      return buildRunResult(cwd, state, finalFinishReason, finalText);
+    } catch (error) {
+      throw streamError ?? error;
+    }
   } finally {
+    await streamConsumer?.flush?.();
     await runner.close();
   }
 }
@@ -155,7 +172,7 @@ function buildSystemPrompt(options: RunAgentOptions): string {
 }
 
 /** 记录单轮推理结束后的耗时与 Token 指标，并在开启 verbose 时打印进度。 */
-function recordStepFinish(event: StepResult<ToolSet>, state: RunState, verbose: boolean) {
+function recordStepEnd(event: StepResult<ToolSet>, state: RunState, verbose: boolean) {
   // 拆分本轮 LLM 推理耗时与工具执行耗时，并提取各类 Token 明细
   const wallMs = Math.round(performance.now() - state.stepStartMs);
   const toolExecMs = state.currentStepToolMs;
