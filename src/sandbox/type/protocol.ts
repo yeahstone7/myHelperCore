@@ -16,6 +16,7 @@ export interface RunMessage {
 export interface CallMessage {
   type: 'call';
   runId: number;
+  /** 单次脚本内递增的工具调用序号，用于配对并发异步回包。 */
   id: number;
   name: string;
   args: Record<string, unknown>;
@@ -25,6 +26,7 @@ export interface CallMessage {
 export interface ReplyMessage {
   type: 'reply';
   runId: number;
+  /** 对应 CallMessage.id 的调用序号。 */
   id: number;
   ok: boolean;
   /** ok 为 true 时为 JSON 序列化后的结果字符串；为 false 时为错误消息文本。 */

@@ -3,6 +3,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 
 dotenv.config({ quiet: true });
 
+// 模型服务配置：优先读取 .env / 环境变量，未设置时回退到本地 oMLX 默认值
 export const OMLX_BASE_URL =
   process.env.OMLX_BASE_URL ?? 'http://127.0.0.1:8000/v1';
 export const OMLX_MODEL =
@@ -23,4 +24,5 @@ export const omlx = createOpenAICompatible({
   }),
 });
 
+/** 默认对话模型实例，供 QuickJS Agent 与对照组共同调用。 */
 export const localModel = omlx.chatModel(OMLX_MODEL);

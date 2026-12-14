@@ -14,6 +14,7 @@ export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult
   const state = createRunState();
   const tools = createRunJsTools(runner, state);
 
+  // 启动多轮推理循环并按轮次采集指标，结束或异常时均自动释放 Worker
   try {
     const result = await generateText({
       model: localModel,
@@ -69,6 +70,7 @@ function createRunJsTools(runner: QuickJsRunner, state: RunState) {
         timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
       }),
       execute: async ({ code, timeout }, { abortSignal }) => {
+        // 校验超时参数（非法值回退 60s）并提交脚本到沙箱执行
         const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
         const timeoutSec = isValidTimeout ? timeout : 60;
         const res = await runner.run(code, timeoutSec, abortSignal);
@@ -127,6 +129,7 @@ function buildSystemPrompt(options: RunAgentOptions): string {
     '- Do not repeat unchanged checks. Once verified, give a concise final answer.',
   ];
 
+  // 注入可选领域工具说明：延迟模式仅列命名空间摘要，否则内联完整 Schema
   if (extraTools.length) {
     sections.push(
       '',
@@ -153,6 +156,7 @@ function buildSystemPrompt(options: RunAgentOptions): string {
 
 /** 记录单轮推理结束后的耗时与 Token 指标，并在开启 verbose 时打印进度。 */
 function recordStepFinish(event: StepResult<ToolSet>, state: RunState, verbose: boolean) {
+  // 拆分本轮 LLM 推理耗时与工具执行耗时，并提取各类 Token 明细
   const wallMs = Math.round(performance.now() - state.stepStartMs);
   const toolExecMs = state.currentStepToolMs;
   const llmMs = Math.max(0, wallMs - toolExecMs);
@@ -192,6 +196,7 @@ function buildRunResult(
   finalFinishReason: string,
   finalText: string
 ): AgentRunResult {
+  // 跨轮次汇总端到端耗时、工具耗时与各维度 Token 用量
   const wallTimeMs = Math.round(performance.now() - state.runStart);
   const toolTimeMs = state.steps.reduce((acc, s) => acc + s.toolExecMs, 0);
   const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);

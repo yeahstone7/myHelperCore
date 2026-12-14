@@ -12,6 +12,7 @@ export interface CompareTask {
   id: string;
   name: string;
   maxSteps?: number;
+  /** 创建单次隔离运行环境，返回工作区路径、提示词、领域工具、判分器与清理函数。 */
   setup(): Promise<{
     cwd: string;
     prompt: string;

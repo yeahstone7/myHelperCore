@@ -11,6 +11,7 @@ import type { AgentRunResult, RunAgentOptions, StepMetric, ToolCallMetric } from
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, prompt, maxSteps = 40, verbose = false, extraTools = [] } = options;
 
+  // 初始化单次对照会话的耗时、轮次与工具调用统计状态
   const runStart = performance.now();
   const steps: StepMetric[] = [];
   const toolCalls: ToolCallMetric[] = [];
@@ -51,6 +52,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
 
   const tools = createBaseToolSet(cwd, extraTools, record);
 
+  // 启动多轮推理循环，按轮次采集 LLM/工具耗时与 Token 明细
   const result = await generateText({
     model: localModel,
     system: buildBaseSystemPrompt(options),
@@ -63,6 +65,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
       currentStepToolMs = 0;
     },
     onStepFinish: (event) => {
+      // 拆分本轮 LLM 推理耗时与工具耗时，并提取各类 Token 明细
       const wallMs = Math.round(performance.now() - stepStartMs);
       const toolExecMs = currentStepToolMs;
       const llmMs = Math.max(0, wallMs - toolExecMs);
@@ -96,6 +99,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     },
   });
 
+  // 跨轮次汇总耗时与 Token 用量，组装与 QuickJS 版对齐的结果结构
   const wallTimeMs = Math.round(performance.now() - runStart);
   const toolTimeMs = steps.reduce((acc, s) => acc + s.toolExecMs, 0);
   const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);
@@ -134,6 +138,7 @@ function createBaseToolSet(
   extraTools: NonNullable<RunAgentOptions['extraTools']>,
   record: <T>(toolName: string, fn: () => Promise<T>) => Promise<T | string>
 ): ToolSet {
+  // 注册 4 个基础文件与 Shell 工具，每次调用均经 record 包装统一记账
   const tools: ToolSet = {
     read: tool({
       description: 'Read a text file in the workspace. Lines are 1-indexed.',
@@ -181,6 +186,7 @@ function createBaseToolSet(
     }),
   };
 
+  // 将可选外部/领域工具按原始 JSON Schema 直接平铺注册给大模型
   for (const extra of extraTools) {
     tools[extra.name] = tool({
       description: extra.description,

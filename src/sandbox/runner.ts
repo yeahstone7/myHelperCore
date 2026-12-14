@@ -20,9 +20,13 @@ import type { ScriptResult } from './type/runtime.ts';
 export class QuickJsRunner {
   private worker?: Worker;
   private readonly cwd: string;
+  /** 按工具名索引的外部/领域工具注册表。 */
   private readonly catalog: Map<string, DomainToolSpec>;
+  /** 递增脚本执行序号（runId），用于丢弃过期 Worker 回包。 */
   private sequence = 0;
+  /** FIFO 串行队列尾节点，保证顶层脚本严格按提交顺序执行。 */
   private tail = Promise.resolve();
+  /** 取消当前在途脚本的钩子，供 close() 或 Worker 异常退出时立即止损。 */
   private cancel?: (reason: string) => void;
   private closed = false;
 
@@ -146,6 +150,7 @@ export class QuickJsRunner {
       case 'bash':
         return execBash(this.cwd, bashSchema.parse(args), { signal, cleanEnv: true });
       case 'list_tools': {
+        // 按命名空间精确筛选并按关键词模糊检索，仅向沙箱暴露工具元数据
         const { query, namespace } = listSchema.parse(args);
         return [...this.catalog.values()]
           .filter((t) => !namespace || t.namespace?.toLowerCase() === namespace.toLowerCase())
@@ -178,6 +183,7 @@ export class QuickJsRunner {
       env: { LANG: process.env.LANG ?? '', TZ: process.env.TZ ?? '' },
     });
 
+    // 监听 Worker 崩溃或意外退出，立即结算在途脚本并回收句柄
     const lost = (reason: string) => {
       if (this.worker !== worker) return;
       this.cancel?.(reason);
@@ -201,6 +207,7 @@ export class QuickJsRunner {
   }
 }
 
+// 宿主侧工具入参校验 Schema：拦截沙箱传入的非法类型、空路径或越界参数
 const fileSchema = z.object({ path: z.string().min(1) });
 const readSchema = fileSchema.extend({ offset: z.number().optional(), limit: z.number().optional() });
 const writeSchema = fileSchema.extend({ content: z.string() });

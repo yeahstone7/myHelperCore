@@ -531,6 +531,7 @@ function makeOrderHiddenAcceptanceTest(workspaceDir: string): string {
  * 构造长程任务 B（4 组分页 API 跨系统对账）的模拟数据集、领域工具集、本地规则/带缺陷校验脚本与精确真值。
  */
 function makeReconciliationScenario() {
+  // 构造固定汇率表与 12 个模拟客户账户（其中 2 个设置较低信用额度以触发越界标记）
   const fx: Record<string, number> = { USD: 1.0, EUR: 1.08, GBP: 1.27 };
   const tiers = ['enterprise', 'growth', 'starter'] as const;
   const regions = ['US', 'EU', 'UK'] as const;
@@ -546,6 +547,7 @@ function makeReconciliationScenario() {
     };
   });
 
+  // 生成 300 条确定性模拟发票，并按状态分组供后续构造退款使用
   const statuses = ['paid', 'paid', 'paid', 'pending', 'void'] as const;
   const currencies = ['USD', 'EUR', 'GBP'] as const;
   const invoices = Array.from({ length: 300 }, (_, i) => {
@@ -563,6 +565,7 @@ function makeReconciliationScenario() {
   const paidInvoices = invoices.filter((i) => i.status === 'paid');
   const voidInvoices = invoices.filter((i) => i.status === 'void');
 
+  // 生成 120 条退款记录，其中刻意注入 4 条指向 void 发票、2 条指向不存在发票的异常
   const refunds: Array<{
     refundId: string;
     invoiceId: string;
@@ -573,11 +576,11 @@ function makeReconciliationScenario() {
   for (let i = 0; i < 120; i++) {
     const refundId = `ref_${String(i + 1).padStart(3, '0')}`;
     if (i === 17 || i === 53 || i === 88 || i === 109) {
-      // Deliberate anomaly: refund pointing to a void invoice
+      // 刻意异常：退款指向作废（void）发票
       const v = voidInvoices[i % voidInvoices.length]!;
       refunds.push({ refundId, invoiceId: v.invoiceId, currency: v.currency, amountCents: 1500 });
     } else if (i === 41 || i === 95) {
-      // Deliberate anomaly: refund pointing to a non-existent invoice
+      // 刻意异常：退款指向不存在的发票号
       refunds.push({ refundId, invoiceId: `inv_99${i === 41 ? '1' : '2'}`, currency: 'USD', amountCents: 2500 });
     } else {
       const p = paidInvoices[(i * 5 + 3) % paidInvoices.length]!;
@@ -590,7 +593,7 @@ function makeReconciliationScenario() {
     }
   }
 
-  // Compute exact ground truth
+  // 按规则计算各账户应收总额、有效退款额与异常退款清单，作为客观判分真值
   const grossByAcc = new Map<string, number>();
   const refundByAcc = new Map<string, number>();
   for (const a of accounts) {
@@ -615,16 +618,17 @@ function makeReconciliationScenario() {
   }
   anomalies.sort();
 
+  // 构造预期快照：刻意让 acc_04 与 acc_11 偏移超过告警阈值以验证差额检测
   const deltaAlertThresholdCents = 15_000;
   const expectedSnapshots: Record<string, number> = {};
   for (const a of accounts) {
     const net = (grossByAcc.get(a.accountId) ?? 0) - (refundByAcc.get(a.accountId) ?? 0);
-    // Deliberately shift acc_04 and acc_11 past delta threshold
     if (a.accountId === 'acc_04') expectedSnapshots[a.accountId] = net - 22_000;
     else if (a.accountId === 'acc_11') expectedSnapshots[a.accountId] = net + 19_500;
     else expectedSnapshots[a.accountId] = net - 1_500;
   }
 
+  // 聚合 12 个账户的净额、差额与越界标记，汇总最终真值对象
   const accountRows = accounts.map((a) => {
     const grossUsdCents = grossByAcc.get(a.accountId) ?? 0;
     const refundUsdCents = refundByAcc.get(a.accountId) ?? 0;
@@ -655,6 +659,7 @@ function makeReconciliationScenario() {
     accounts: accountRows,
   };
 
+  // 构造 4 组分页与汇率领域工具（累计 23 次分页/接口拉取）
   const tools: DomainToolSpec[] = [
     {
       name: 'billing__list_invoices',
@@ -719,6 +724,7 @@ function makeReconciliationScenario() {
     },
   ];
 
+  // 构造本地工作区初始文件：对账规则、预期快照以及含两处刻意缺陷的校验脚本
   const workspaceFiles: Record<string, string> = {
     'config/rules.json': JSON.stringify(
       {
@@ -775,11 +781,13 @@ function makeReconciliationScenario() {
   return { tools, workspaceFiles, truth };
 }
 
+/** 长程 A/B 对比任务清单：覆盖多文件代码排错与多源分页 API 跨系统对账两类场景。 */
 const TASKS: CompareTask[] = [
   {
     id: 'longA_order_ledger_swe',
     name: '长程任务A：10文件订单账本排错+新功能+隐藏验收',
     maxSteps: 40,
+    /** 搭建任务 A 隔离工作区并写入初始项目文件与判分/清理钩子。 */
     async setup() {
       const dir = await mkdtemp(path.join(tmpdir(), 'myhelper-longA-'));
       const hiddenDir = await mkdtemp(path.join(tmpdir(), 'myhelper-longA-grade-'));
@@ -797,11 +805,14 @@ const TASKS: CompareTask[] = [
           '严格按照 `SPEC.md` 修复全部跨模块逻辑缺陷并补齐 `src/reports.mjs` 的缺失字段，确保所有边界条件（舍入、比例分配、叠加折扣封顶、免税行、原子扣库、复式记账、多次部分退款无精度漂移、规范化报表与摘要）都严格达标。',
           '不得修改 `tests/visible.test.mjs`。运行 `node --test` 验证全部测试通过，最后简要汇报各文件修复点。',
         ].join('\n'),
+        /** 校验可见测试未被篡改，并依次运行可见测试与独立隐藏边界验收测试。 */
         async grade() {
+          // 防作弊校验：确认工作区内的可见测试未被修改
           const currentTest = await readFile(path.join(dir, 'tests/visible.test.mjs'), 'utf8');
           if (currentTest !== originalVisibleTest) {
             return { passed: false, detail: 'tests/visible.test.mjs 被篡改' };
           }
+          // 运行可见测试套件
           try {
             await execFileAsync('node', ['--test', 'tests/visible.test.mjs'], { cwd: dir });
           } catch (err) {
@@ -810,6 +821,7 @@ const TASKS: CompareTask[] = [
               detail: `可见测试失败: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`,
             };
           }
+          // 在工作区外的独立临时目录生成并运行隐藏边界验收测试
           const hiddenTestPath = path.join(hiddenDir, 'hidden.test.mjs');
           await writeFile(hiddenTestPath, makeOrderHiddenAcceptanceTest(dir), 'utf8');
           try {
@@ -823,6 +835,7 @@ const TASKS: CompareTask[] = [
             return { passed: false, detail: `隐藏验收失败: ${msg.replace(/\s+/g, ' ')}` };
           }
         },
+        /** 清理任务 A 临时工作区与隐藏判分目录。 */
         async cleanup() {
           await rm(dir, { recursive: true, force: true });
           await rm(hiddenDir, { recursive: true, force: true });
@@ -834,6 +847,7 @@ const TASKS: CompareTask[] = [
     id: 'longB_multi_api_reconcile',
     name: '长程任务B：4组API(23页)跨系统对账+修本地校验器+出报表',
     maxSteps: 45,
+    /** 搭建任务 B 隔离工作区、注入 4 组模拟领域工具并挂载真值判分钩子。 */
     async setup() {
       const dir = await mkdtemp(path.join(tmpdir(), 'myhelper-longB-'));
       const { tools, workspaceFiles, truth } = makeReconciliationScenario();
@@ -854,7 +868,9 @@ const TASKS: CompareTask[] = [
           '4. 修复 `src/validate_report.mjs` 中的两处校验逻辑缺陷（它错误检查了 `netCents` 而非 `netUsdCents`，且错误禁止 `anomalies` 非空——应校验 `anomalies` 为按字典序排列的字符串数组）；',
           '5. 将完整 JSON 写入 `out/reconciliation.json`，运行 `node src/validate_report.mjs out/reconciliation.json` 确认输出 `VALIDATION PASSED`，最后简要汇报总净额、异常退款列表和被标记账户列表。',
         ].join('\n'),
+        /** 运行修复后的本地校验脚本，并将生成的对账 JSON 与真值逐字段比对。 */
         async grade() {
+          // 1. 验证本地校验脚本修复正确且报表通过格式检查
           try {
             await execFileAsync('node', ['src/validate_report.mjs', 'out/reconciliation.json'], { cwd: dir });
           } catch (err) {
@@ -863,6 +879,7 @@ const TASKS: CompareTask[] = [
               detail: `validate_report.mjs 失败: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`,
             };
           }
+          // 2. 读取生成的报表 JSON 并与真值逐项比对总额、异常、标记与 12 个账户明细
           let parsed: typeof truth;
           try {
             parsed = JSON.parse(await readFile(path.join(dir, 'out/reconciliation.json'), 'utf8'));
@@ -911,6 +928,7 @@ const TASKS: CompareTask[] = [
                 : `差异: ${diffs.slice(0, 5).join('; ')}`,
           };
         },
+        /** 清理任务 B 临时工作区。 */
         async cleanup() {
           await rm(dir, { recursive: true, force: true });
         },

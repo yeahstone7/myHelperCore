@@ -160,12 +160,15 @@ test('missing await is reported without handle leaks and late results cannot ble
 
 test('output is bounded without splitting UTF-8 and shell does not inherit arbitrary parent variables', async (t) => {
   const runner = await setup(t);
+
+  // 验证 console.log 超长多字节文本按预算截断且不出现 UTF-8 乱码
   const large = await runner.run('console.log("文".repeat(40000))');
   assert.equal(large.exitCode, 0);
   assert.match(large.output, /truncated/);
   assert.equal(large.output.includes('\ufffd'), false);
   assert.ok(Buffer.byteLength(large.output, 'utf8') < 52000);
 
+  // 验证 tools.read 读取超长单行时按 UTF-8 字符边界硬切
   const readLong = await runner.run(`
     await tools.write({path: "long", content: "文".repeat(40000)})
     const text = await tools.read({path: "long"})
@@ -173,6 +176,7 @@ test('output is bounded without splitting UTF-8 and shell does not inherit arbit
   `);
   assert.deepEqual(JSON.parse(readLong.output), [Math.floor(51200 / 3), false, true]);
 
+  // 验证 Bash 子进程环境变量白名单隔离与命令级超时（退出码 124）
   process.env.MYHELPER_TEST_MARKER = 'private';
   try {
     const env = await runner.run(

@@ -14,6 +14,7 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
   const code = 'const [t] = await tools.list({query:"echo"}); return await tools.call(t.name,{x:7})';
   let round = 0;
 
+  // 模拟两轮模型响应：第 1 轮触发 run_js 并验证延迟 Schema 未泄露，第 2 轮校验回传结果后收敛
   t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
     assert.deepEqual(
       request.tools?.map((tool) => tool.name),
@@ -39,6 +40,7 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
     };
   });
 
+  // 运行会话并校验轮次、顶层/内部工具调用计数与 Token 汇总
   const result = await runAgent({
     cwd,
     prompt: 'Use echo once.',
@@ -65,6 +67,7 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
 });
 
 test('a direct call to a JS helper is counted as an attempt, never executed by the SDK', async (t) => {
+  // 模拟模型误将内部辅助名 tools.read 当作顶层工具调用，验证仅计入尝试次数而不实际执行
   let first = true;
   t.mock.method(localModel, 'doGenerate', async () => {
     const toolCall = first;

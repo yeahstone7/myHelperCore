@@ -16,6 +16,7 @@ export interface ReadInput {
   path: string;
   /** 1-indexed 起始行号（从第 1 行开始计数）。 */
   offset?: number;
+  /** 最多读取的行数（仍受默认 2000 行 / 50 KiB 上限约束）。 */
   limit?: number;
 }
 

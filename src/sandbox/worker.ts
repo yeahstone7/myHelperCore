@@ -20,6 +20,7 @@ if (!parentPort) {
   throw new Error('sandbox/worker.ts must run inside a Worker thread');
 }
 
+// 单次脚本隔离资源上限：64 MiB 堆内存、1 MiB 调用栈
 const MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const MAX_STACK_BYTES = 1024 * 1024;
 
@@ -83,6 +84,7 @@ function handleReply(msg: ReplyMessage) {
 
   const { vm, runtime, parseJsonFn } = active;
   if (msg.ok) {
+    // 成功回包：用缓存的原始 JSON.parse 在沙箱内反序列化后 resolve，避免受用户篡改影响
     const strH = vm.newString(msg.payload);
     const parsedRes = vm.callFunction(parseJsonFn, vm.undefined, strH);
     strH.dispose();
@@ -98,11 +100,13 @@ function handleReply(msg: ReplyMessage) {
       parsedRes.value.dispose();
     }
   } else {
+    // 失败回包：将宿主错误文本封装为沙箱内 Error 对象并 reject
     const errH = vm.newError(msg.payload);
     deferred.reject(errH);
     errH.dispose();
   }
 
+  // 释放 deferred 句柄并排空微任务队列，驱动 await 后的脚本继续执行
   deferred.dispose();
   drainJobs(runtime);
 }
@@ -117,6 +121,7 @@ function createOutputBuffer(maxBytes: number, maxLines: number): OutputBuffer {
   const emit = (value: string) => {
     if (truncated) return;
 
+    // 超出剩余字节预算时按 UTF-8 字符边界回退截断，防止切碎多字节字符
     const chunk = Buffer.from(value, 'utf8');
     const remaining = maxBytes - bytes;
     if (chunk.length > remaining) {
@@ -202,6 +207,7 @@ function installBindings(
   emitFn.dispose();
   digestFn.dispose();
 
+  // 提取引导脚本保留的原始 JSON.parse 与收尾输出句柄，供宿主安全调用
   const api = vm.unwrapResult(apiRes);
   const parseJsonFn = vm.getProp(api, 'parseJson');
   const finishFn = vm.getProp(api, 'finish');
@@ -218,6 +224,7 @@ async function evaluateAndFinish(
   code: string,
   timeoutMs: number
 ): Promise<EvalOutcome> {
+  // 包装为异步 IIFE 在沙箱中求值，同步语法错误或立即抛错直接分类返回
   const { vm, runtime, deadline } = sandbox;
   const evalRes = vm.evalCode(`(async () => {\n${code}\n})()`, 'agent.js');
   if (evalRes.error) {

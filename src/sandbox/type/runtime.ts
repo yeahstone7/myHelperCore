@@ -35,7 +35,9 @@ export interface SandboxHandles {
 
 /** 引导脚本返回给宿主侧保留的只读函数句柄集合。 */
 export interface SandboxBindings {
+  /** 沙箱启动时缓存的原始 JSON.parse 句柄，防止被脚本篡改全局 JSON 对象。 */
   parseJsonFn: QuickJSHandle;
+  /** 将脚本最终返回值统一输出到日志缓冲区的收尾函数句柄。 */
   finishFn: QuickJSHandle;
 }
 

@@ -30,6 +30,7 @@ export interface ToolCallMetric {
 
 /** 单轮 LLM 请求的耗时、Token 与工具调用指标。 */
 export interface StepMetric {
+  /** 当前推理轮次编号（从 0 开始）。 */
   stepNumber: number;
   /** 本轮端到端总耗时（LLM 耗时 + 工具耗时）。 */
   wallMs: number;
@@ -42,7 +43,9 @@ export interface StepMetric {
   outputTokens: number;
   /** 思考/推理链路消耗的 Token 数（包含在 outputTokens 内）。 */
   reasoningTokens: number;
+  /** 最终可见正文消耗的 Token 数（包含在 outputTokens 内）。 */
   textTokens: number;
+  /** 本轮模型请求发起的工具调用次数（含被 SDK 拦截未执行的尝试）。 */
   toolCalls: number;
   toolNames: string[];
 }
@@ -74,12 +77,15 @@ export interface AgentRunResult {
 
 /** runAgent 内部使用的单次会话可变统计状态。 */
 export interface RunState {
+  /** 会话启动时的 performance.now() 高精度时间戳（毫秒）。 */
   runStart: number;
   steps: StepMetric[];
   toolCalls: ToolCallMetric[];
   innerHelperCalls: Record<string, number>;
   currentStep: number;
+  /** 当前轮次开始时的 performance.now() 时间戳（毫秒）。 */
   stepStartMs: number;
+  /** 当前轮次内已累计的工具执行耗时（毫秒），每轮开始时清零。 */
   currentStepToolMs: number;
   toolErrors: number;
 }

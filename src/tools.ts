@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { BashInput, BashResult, EditInput, ReadInput, WriteInput } from './type/tools.ts';
 
+// 宿主工具默认安全上限：最多 2000 行 / 50 KiB 输出，Bash 默认超时 30 秒
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 30;
@@ -49,6 +50,7 @@ function truncateHead(lines: string[], maxLines = DEFAULT_MAX_LINES, maxBytes = 
     const line = lines[i]!;
     const lineBytes = Buffer.byteLength(line, 'utf8') + (kept.length > 0 ? 1 : 0);
     if (bytes + lineBytes > maxBytes) {
+      // 首行单行即超字节上限时按 UTF-8 字符边界硬切，避免返回空结果
       if (kept.length === 0) {
         kept.push(sliceUtf8Bytes(line, maxBytes));
         truncatedBy = 'long line';
@@ -85,6 +87,7 @@ function truncateTail(text: string, maxLines = DEFAULT_MAX_LINES, maxBytes = DEF
     }
     const line = lines[i]!;
     const lineBytes = Buffer.byteLength(line, 'utf8') + (kept.length > 0 ? 1 : 0);
+    // 至少保留最后一行后再按字节上限截断，避免超长末行导致返回空内容
     if (kept.length > 0 && bytes + lineBytes > maxBytes) {
       truncated = true;
       break;
@@ -116,6 +119,7 @@ export async function execRead(cwd: string, input: ReadInput): Promise<string> {
     throw new Error(`Offset ${startLine} is beyond end of file (${totalLines} lines total)`);
   }
 
+  // 将 1-indexed 的 offset/limit 换算为数组切片边界
   const startIdx = startLine - 1;
   const endIdx =
     input.limit !== undefined
@@ -123,6 +127,7 @@ export async function execRead(cwd: string, input: ReadInput): Promise<string> {
       : totalLines;
   const selected = allLines.slice(startIdx, endIdx);
 
+  // 头部截断并按截断原因或剩余行数拼接续读提示
   const result = truncateHead(selected);
   const shownEnd = startLine + result.outputLines - 1;
 
@@ -252,7 +257,7 @@ export async function execBash(
           process.kill(-child.pid, 'SIGKILL');
           return;
         } catch {
-          /* Process group already gone; try the direct child. */
+          // 进程组可能已退出，回退为直接强杀子进程
         }
       }
       child.kill('SIGKILL');
@@ -282,6 +287,7 @@ export async function execBash(
     child.stdout.on('data', append);
     child.stderr.on('data', append);
 
+    // 进程退出收尾：清理定时器与取消监听，尾部截断输出并拼装截断/超时提示
     child.on('close', (code) => {
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', kill);
@@ -307,6 +313,7 @@ export async function execBash(
       });
     });
 
+    // 进程启动失败兜底（如二进制缺失或权限异常），统一返回退出码 1
     child.on('error', (err) => {
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', kill);
