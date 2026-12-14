@@ -70,6 +70,7 @@ export class QuickJsRunner {
     const controller = new AbortController();
 
     return new Promise((resolve) => {
+      // 统一收口：确保单次执行只结算一次，并在异常/超时时回收 Worker
       const finish = (exitCode: number, output: string, recycle = false) => {
         if (controller.signal.aborted) return;
 
@@ -90,6 +91,7 @@ export class QuickJsRunner {
         worker.postMessage(msg);
       };
 
+      // 监听 Worker 消息：结算完成回包或异步分发宿主工具调用
       const onMessage = async (msg: CallMessage | DoneMessage) => {
         if (msg.runId !== runId || controller.signal.aborted) return;
 
@@ -113,6 +115,7 @@ export class QuickJsRunner {
         }
       };
 
+      // 挂载超时定时器与取消信号后正式向 Worker 下发脚本
       this.cancel = fail;
       const timer = setTimeout(() => {
         finish(124, `Script timed out after ${timeoutSeconds}s. Sandbox recycled.`, true);

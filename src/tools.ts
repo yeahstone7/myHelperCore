@@ -157,12 +157,13 @@ export async function execEdit(cwd: string, input: EditInput): Promise<string> {
     throw new Error('edits must be a non-empty array of { oldText, newText }');
   }
 
+  // 读取原文件并统一为 LF 匹配，写回时保留原换行符风格
   const original = await readFile(absPath, 'utf8');
   const usesCRLF = original.includes('\r\n');
   const normalized = usesCRLF ? original.replace(/\r\n/g, '\n') : original;
 
+  // 逐条定位并校验每段 oldText 必须在文件中恰好唯一匹配
   const matches: Array<{ start: number; end: number; newText: string; index: number }> = [];
-
   for (let i = 0; i < input.edits.length; i++) {
     const edit = input.edits[i]!;
     const oldNorm = edit.oldText.replace(/\r\n/g, '\n');
@@ -188,6 +189,7 @@ export async function execEdit(cwd: string, input: EditInput): Promise<string> {
     matches.push({ start: first, end: first + oldNorm.length, newText: newNorm, index: i });
   }
 
+  // 按起始偏移排序并拦截重叠区间，避免替换互相覆盖
   matches.sort((a, b) => a.start - b.start);
   for (let i = 1; i < matches.length; i++) {
     if (matches[i]!.start < matches[i - 1]!.end) {
@@ -197,6 +199,7 @@ export async function execEdit(cwd: string, input: EditInput): Promise<string> {
     }
   }
 
+  // 顺序拼接替换结果，确认有实质变动后一次性写回磁盘
   let updated = '';
   let cursor = 0;
   for (const m of matches) {
@@ -231,6 +234,7 @@ export async function execBash(
   const start = performance.now();
 
   return new Promise<BashResult>((resolve) => {
+    // 按环境变量白名单与独立进程组拉起 bash
     const { PATH, HOME, TMPDIR, LANG, LC_ALL, TZ } = process.env;
     const group = !!options.signal && process.platform !== 'win32';
     const child = spawn('/bin/bash', [options.cleanEnv ? '-c' : '-lc', input.command], {
@@ -240,6 +244,7 @@ export async function execBash(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    // 绑定超时与外部取消信号，按进程组级联强杀防止遗留孤儿进程
     let timedOut = false;
     const kill = () => {
       if (group && child.pid) {
@@ -258,6 +263,7 @@ export async function execBash(
     }, timeoutSec * 1000);
     options.signal?.addEventListener('abort', kill, { once: true });
 
+    // 流式尾部缓冲：实时丢弃超出 50 KiB 的头部输出，避免大日志撑爆宿主内存
     const chunks: Buffer[] = [];
     let buffered = 0;
     let dropped = false;

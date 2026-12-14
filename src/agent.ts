@@ -73,11 +73,13 @@ function createRunJsTools(runner: QuickJsRunner, state: RunState) {
         const timeoutSec = isValidTimeout ? timeout : 60;
         const res = await runner.run(code, timeoutSec, abortSignal);
 
+        // 累加单轮耗时与沙箱内部工具调用计数
         state.currentStepToolMs += res.durationMs;
         for (const [k, v] of Object.entries(res.innerCalls)) {
           state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
         }
 
+        // 记录本次 run_js 顶层调用明细与失败数
         const ok = res.exitCode === 0;
         const error = ok ? undefined : `JavaScript exited with code ${res.exitCode}`;
         if (!ok) state.toolErrors++;

@@ -168,6 +168,7 @@ function installBindings(
 ): SandboxBindings {
   let serial = 0;
 
+  // 注册宿主工具桥接：在沙箱内返回挂起 Promise，发消息让主线程异步代办
   const callHostFn = vm.newFunction('__callHost', (nameH, argsJsonH) => {
     if (active?.runId !== runId) throw new Error('Script already finished');
 
@@ -193,6 +194,7 @@ function installBindings(
     return vm.newString(hex);
   });
 
+  // 执行引导脚本绑定冻结的全局工具，并立即释放临时句柄
   const factory = vm.unwrapResult(vm.evalCode(BOOTSTRAP_JS, 'myhelper-api.js'));
   const apiRes = vm.callFunction(factory, vm.undefined, callHostFn, emitFn, digestFn);
   factory.dispose();
@@ -224,6 +226,7 @@ async function evaluateAndFinish(
     return classifyError(dumped, deadline, timeoutMs);
   }
 
+  // 将 QuickJS Promise 桥接为宿主 Promise 并排空微任务队列
   const settledPromise = vm.resolvePromise(evalRes.value);
   evalRes.value.dispose();
   drainJobs(runtime);
@@ -235,6 +238,7 @@ async function evaluateAndFinish(
     return classifyError(dumped, deadline, timeoutMs);
   }
 
+  // 拦截漏写 await 的挂起工具调用，并格式化脚本返回值
   try {
     if (pending.size > 0) {
       return { exitCode: 1, failure: 'Error: Await all tool calls before returning' };
