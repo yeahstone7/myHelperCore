@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { QuickJsRunner } from '../src/sandbox/runner.ts';
-import type { DomainToolSpec } from '../src/tools.ts';
+import type { DomainToolSpec } from '../src/type/tools.ts';
 
 /** 为单条沙箱测试创建临时工作区与 QuickJsRunner，并注册测试结束后的自动关闭与目录清理钩子。 */
 async function setup(t: TestContext, tools: DomainToolSpec[] = []) {

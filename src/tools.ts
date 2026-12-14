@@ -1,54 +1,11 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { JSONSchema7 } from 'ai';
+import type { BashInput, BashResult, EditInput, ReadInput, WriteInput } from './type/tools.ts';
 
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 30;
-
-export interface DomainToolSpec {
-  /** Unique tool name, e.g. "billing__list_invoices" */
-  name: string;
-  /** Optional namespace/group, e.g. "billing" */
-  namespace?: string;
-  description: string;
-  inputSchema: JSONSchema7;
-  execute: (args: Record<string, unknown>) => Promise<unknown> | unknown;
-}
-
-export interface ReadInput {
-  path: string;
-  offset?: number;
-  limit?: number;
-}
-
-export interface WriteInput {
-  path: string;
-  content: string;
-}
-
-export interface TextEdit {
-  oldText: string;
-  newText: string;
-}
-
-export interface EditInput {
-  path: string;
-  edits: TextEdit[];
-}
-
-export interface BashInput {
-  command: string;
-  timeout?: number;
-}
-
-export interface BashResult {
-  exitCode: number;
-  output: string;
-  truncated: boolean;
-  durationMs: number;
-}
 
 /**
  * 将目标路径归一化为绝对路径并校验其位于工作区目录内，防止通过 `../` 或绝对路径越界访问。

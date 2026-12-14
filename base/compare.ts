@@ -3,29 +3,23 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { runAgent, type AgentRunResult } from '../src/agent.ts';
-import type { DomainToolSpec } from '../src/tools.ts';
+import { runAgent } from '../src/agent.ts';
+import type { DomainToolSpec } from '../src/type/tools.ts';
 import { runBaseAgent } from './agent.ts';
+import type { CompareTask, Row } from './type/compare.ts';
 
 const execFileAsync = promisify(execFile);
 
-interface TaskGrade {
-  passed: boolean;
-  detail: string;
-}
+/** 主函数：依次对所有长程对比任务分别运行 base（4 工具）与 myHelper（QuickJS），并输出汇总 JSON。 */
+async function main() {
+  const rows: Row[] = [];
+  for (const task of TASKS) {
+    rows.push(await runOne(task, 'base (4-tool)'));
+    rows.push(await runOne(task, 'myHelper (QuickJS)'));
+  }
 
-interface CompareTask {
-  id: string;
-  name: string;
-  maxSteps?: number;
-  setup(): Promise<{
-    cwd: string;
-    prompt: string;
-    extraTools?: DomainToolSpec[];
-    deferDomainSchemas?: boolean;
-    grade(run: AgentRunResult): Promise<TaskGrade>;
-    cleanup(): Promise<void>;
-  }>;
+  console.log('\n==================== LONG-HORIZON COMPARISON SUMMARY ====================');
+  console.log(JSON.stringify(rows, null, 2));
 }
 
 // ============================================================================
@@ -925,25 +919,6 @@ const TASKS: CompareTask[] = [
   },
 ];
 
-interface Row {
-  taskId: string;
-  taskName: string;
-  side: 'base (4-tool)' | 'myHelper (QuickJS)';
-  passed: boolean;
-  detail: string;
-  rounds: number;
-  sdkToolCalls: number;
-  hostCalls: number;
-  toolErrors: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  totalTokens: number;
-  wallSec: number;
-  toolSec: number;
-}
-
 /** 对计数映射表的所有数值求和，用于汇总单次运行中的宿主工具总调用次数。 */
 function sumValues(rec: Record<string, number>): number {
   return Object.values(rec).reduce((a, b) => a + b, 0);
@@ -993,11 +968,4 @@ async function runOne(
   }
 }
 
-const rows: Row[] = [];
-for (const task of TASKS) {
-  rows.push(await runOne(task, 'base (4-tool)'));
-  rows.push(await runOne(task, 'myHelper (QuickJS)'));
-}
-
-console.log('\n==================== LONG-HORIZON COMPARISON SUMMARY ====================');
-console.log(JSON.stringify(rows, null, 2));
+await main();

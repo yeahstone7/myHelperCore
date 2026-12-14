@@ -1,40 +1,12 @@
 import { generateText, jsonSchema, stepCountIs, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
-import type { AgentRunResult, RunAgentOptions, StepMetric, ToolCallMetric } from '../src/agent.ts';
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
+import type { AgentRunResult, RunAgentOptions, StepMetric, ToolCallMetric } from '../src/type/agent.ts';
 
 /**
- * 拼装 4 工具对照组（base）的系统提示词：说明 read/write/edit/bash 四个直接工具及并发与校验规则。
- */
-export function buildBaseSystemPrompt(options: RunAgentOptions): string {
-  const { cwd, extraInstructions } = options;
-  const sections = [
-    'You are a coding assistant. Help users inspect files, run commands, and modify code.',
-    '',
-    '<tools>',
-    '- read: Read file contents (1-indexed offset/limit; capped at 2000 lines / 50 KiB)',
-    '- write: Create or overwrite a file',
-    '- edit: Make precise file edits with exact unique text replacement (supports multiple disjoint edits in one call)',
-    '- bash: Execute bash commands (ls, rg, find, tests, etc.; timeout in seconds)',
-    '</tools>',
-    '',
-    '<rules>',
-    '- Minimize LLM round-trips without sacrificing accuracy or verification.',
-    '- Batch independent read/bash calls in parallel in the same turn whenever possible.',
-    '- Always read files before editing them. Match edits[].oldText uniquely with concise surrounding context.',
-    '- Check exitCode and actual test/build output before concluding. Never guess line numbers or results.',
-    '- Once verified, give a concise final answer.',
-    '</rules>',
-  ];
-
-  if (extraInstructions) sections.push('', extraInstructions);
-  sections.push('', '<cwd>', cwd, '</cwd>');
-  return sections.join('\n');
-}
-
-/**
- * 运行传统多工具对照组 Agent：直接向模型注册 read/write/edit/bash 及可选领域工具，记录同等口径的指标以便 A/B 对比。
+ * 主函数：运行传统 4 工具对照组 Agent（直接注册 read/write/edit/bash 及可选外部工具），
+ * 输出与 QuickJS 版一致的指标结构用于 A/B 对比。
  */
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, prompt, maxSteps = 40, verbose = false, extraTools = [] } = options;
@@ -54,7 +26,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   let currentStepToolMs = 0;
   let toolErrors = 0;
 
-  /** 包装单次工具调用，统一统计调用次数、耗时、失败数并兜底把异常转为文本返给模型。 */
+  /** 包装单次工具执行，统一累计次数、耗时、失败数并兜底把异常转为文本返回给模型。 */
   async function record<T>(toolName: string, fn: () => Promise<T>): Promise<T | string> {
     innerHelperCalls[toolName] = (innerHelperCalls[toolName] ?? 0) + 1;
     const t0 = performance.now();
@@ -74,6 +46,91 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     }
   }
 
+  const tools = createBaseToolSet(cwd, extraTools, record);
+
+  const result = await generateText({
+    model: localModel,
+    system: buildBaseSystemPrompt(options),
+    prompt,
+    tools,
+    stopWhen: stepCountIs(maxSteps),
+    onStepStart: ({ stepNumber }) => {
+      currentStep = stepNumber;
+      stepStartMs = performance.now();
+      currentStepToolMs = 0;
+    },
+    onStepFinish: (event) => {
+      const wallMs = Math.round(performance.now() - stepStartMs);
+      const toolExecMs = currentStepToolMs;
+      const llmMs = Math.max(0, wallMs - toolExecMs);
+      const inputTokens = event.usage.inputTokens ?? 0;
+      const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
+      const outputTokens = event.usage.outputTokens ?? 0;
+      const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
+      const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
+      const toolNames = event.toolCalls.map((tc) => tc.toolName);
+
+      steps.push({
+        stepNumber: event.stepNumber,
+        wallMs,
+        toolExecMs,
+        llmMs,
+        finishReason: event.finishReason,
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        reasoningTokens,
+        textTokens,
+        toolCalls: event.toolCalls.length,
+        toolNames,
+      });
+
+      if (verbose) {
+        console.error(
+          `[base step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
+        );
+      }
+    },
+  });
+
+  const wallTimeMs = Math.round(performance.now() - runStart);
+  const toolTimeMs = steps.reduce((acc, s) => acc + s.toolExecMs, 0);
+  const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);
+  const inputTokens = steps.reduce((acc, s) => acc + s.inputTokens, 0);
+  const cacheReadTokens = steps.reduce((acc, s) => acc + s.cacheReadTokens, 0);
+  const outputTokens = steps.reduce((acc, s) => acc + s.outputTokens, 0);
+  const reasoningTokens = steps.reduce((acc, s) => acc + s.reasoningTokens, 0);
+  const textTokens = steps.reduce((acc, s) => acc + s.textTokens, 0);
+
+  return {
+    model: OMLX_MODEL,
+    cwd,
+    wallTimeMs,
+    llmTimeMs,
+    toolTimeMs,
+    stepCount: steps.length,
+    totalToolCalls: toolCalls.length,
+    innerHelperCalls,
+    toolErrors,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    reasoningTokens,
+    textTokens,
+    totalTokens: inputTokens + outputTokens,
+    finalFinishReason: result.finishReason,
+    finalText: result.text,
+    steps,
+    toolCalls,
+  };
+}
+
+/** 构造对照组直接暴露给大模型的 4 个基础工具与可选外部工具集。 */
+function createBaseToolSet(
+  cwd: string,
+  extraTools: NonNullable<RunAgentOptions['extraTools']>,
+  record: <T>(toolName: string, fn: () => Promise<T>) => Promise<T | string>
+): ToolSet {
   const tools: ToolSet = {
     read: tool({
       description: 'Read a text file in the workspace. Lines are 1-indexed.',
@@ -133,79 +190,32 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     });
   }
 
-  const result = await generateText({
-    model: localModel,
-    system: buildBaseSystemPrompt(options),
-    prompt,
-    tools,
-    stopWhen: stepCountIs(maxSteps),
-    onStepStart: ({ stepNumber }) => {
-      currentStep = stepNumber;
-      stepStartMs = performance.now();
-      currentStepToolMs = 0;
-    },
-    onStepFinish: (event) => {
-      const wallMs = Math.round(performance.now() - stepStartMs);
-      const toolExecMs = currentStepToolMs;
-      const llmMs = Math.max(0, wallMs - toolExecMs);
-      const inputTokens = event.usage.inputTokens ?? 0;
-      const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
-      const outputTokens = event.usage.outputTokens ?? 0;
-      const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
-      const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
-      const toolNames = event.toolCalls.map((tc) => tc.toolName);
+  return tools;
+}
 
-      steps.push({
-        stepNumber: event.stepNumber,
-        wallMs,
-        toolExecMs,
-        llmMs,
-        finishReason: event.finishReason,
-        inputTokens,
-        cacheReadTokens,
-        outputTokens,
-        reasoningTokens,
-        textTokens,
-        toolCalls: event.toolCalls.length,
-        toolNames,
-      });
+/** 拼装 4 工具对照组的系统提示词：说明 read/write/edit/bash 及并发与验证约束。 */
+function buildBaseSystemPrompt(options: RunAgentOptions): string {
+  const { cwd, extraInstructions } = options;
+  const sections = [
+    'You are a coding assistant. Help users inspect files, run commands, and modify code.',
+    '',
+    '<tools>',
+    '- read: Read file contents (1-indexed offset/limit; capped at 2000 lines / 50 KiB)',
+    '- write: Create or overwrite a file',
+    '- edit: Make precise file edits with exact unique text replacement (supports multiple disjoint edits in one call)',
+    '- bash: Execute bash commands (ls, rg, find, tests, etc.; timeout in seconds)',
+    '</tools>',
+    '',
+    '<rules>',
+    '- Minimize LLM round-trips without sacrificing accuracy or verification.',
+    '- Batch independent read/bash calls in parallel in the same turn whenever possible.',
+    '- Always read files before editing them. Match edits[].oldText uniquely with concise surrounding context.',
+    '- Check exitCode and actual test/build output before concluding. Never guess line numbers or results.',
+    '- Once verified, give a concise final answer.',
+    '</rules>',
+  ];
 
-      if (verbose) {
-        console.log(
-          `[base step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
-        );
-      }
-    },
-  });
-
-  const wallTimeMs = Math.round(performance.now() - runStart);
-  const toolTimeMs = steps.reduce((acc, s) => acc + s.toolExecMs, 0);
-  const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);
-  const inputTokens = steps.reduce((acc, s) => acc + s.inputTokens, 0);
-  const cacheReadTokens = steps.reduce((acc, s) => acc + s.cacheReadTokens, 0);
-  const outputTokens = steps.reduce((acc, s) => acc + s.outputTokens, 0);
-  const reasoningTokens = steps.reduce((acc, s) => acc + s.reasoningTokens, 0);
-  const textTokens = steps.reduce((acc, s) => acc + s.textTokens, 0);
-
-  return {
-    model: OMLX_MODEL,
-    cwd,
-    wallTimeMs,
-    llmTimeMs,
-    toolTimeMs,
-    stepCount: steps.length,
-    totalToolCalls: toolCalls.length,
-    innerHelperCalls,
-    toolErrors,
-    inputTokens,
-    cacheReadTokens,
-    outputTokens,
-    reasoningTokens,
-    textTokens,
-    totalTokens: inputTokens + outputTokens,
-    finalFinishReason: result.finishReason,
-    finalText: result.text,
-    steps,
-    toolCalls,
-  };
+  if (extraInstructions) sections.push('', extraInstructions);
+  sections.push('', '<cwd>', cwd, '</cwd>');
+  return sections.join('\n');
 }

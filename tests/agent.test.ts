@@ -3,7 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { requestedCalls, runAgent } from '../src/agent.ts';
+import { runAgent } from '../src/agent.ts';
+import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';
 
 test('run_js registers one tool and passes nested QuickJS results through the SDK', async (t) => {

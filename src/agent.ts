@@ -1,78 +1,98 @@
-import { generateText, stepCountIs, tool } from 'ai';
+import { generateText, stepCountIs, tool, type StepResult, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { localModel, OMLX_MODEL } from './model.ts';
 import { QuickJsRunner } from './sandbox/runner.ts';
-import type { DomainToolSpec } from './tools.ts';
-
-export interface RunAgentOptions {
-  cwd: string;
-  prompt: string;
-  maxSteps?: number;
-  verbose?: boolean;
-  extraTools?: DomainToolSpec[];
-  /** Discover domain tool schemas at runtime via tools.list() instead of injecting them into the prompt. */
-  deferDomainSchemas?: boolean;
-  /** Optional extra instructions appended to the system prompt. */
-  extraInstructions?: string;
-}
-
-export interface ToolCallMetric {
-  step: number;
-  toolName: string;
-  durationMs: number;
-  ok: boolean;
-  error?: string;
-  innerCalls?: Record<string, number>;
-}
-
-export interface StepMetric {
-  stepNumber: number;
-  wallMs: number;
-  toolExecMs: number;
-  llmMs: number;
-  finishReason: string;
-  inputTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  textTokens: number;
-  toolCalls: number;
-  toolNames: string[];
-}
-
-export interface AgentRunResult {
-  model: string;
-  cwd: string;
-  wallTimeMs: number;
-  llmTimeMs: number;
-  toolTimeMs: number;
-  stepCount: number;
-  totalToolCalls: number;
-  innerHelperCalls: Record<string, number>;
-  toolErrors: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  outputTokens: number;
-  reasoningTokens: number;
-  textTokens: number;
-  totalTokens: number;
-  finalFinishReason: string;
-  finalText: string;
-  steps: StepMetric[];
-  toolCalls: ToolCallMetric[];
-}
+import type { AgentRunResult, RunAgentOptions, RunState } from './type/agent.ts';
 
 /**
- * 统计模型在各轮中实际尝试发起的工具调用总数（包含被 SDK 拦截未执行的无效调用）。
+ * 主函数：启动一次完整的 QuickJS 沙箱 Agent 会话并汇总结果，结束时自动释放 Worker。
+ * 主流程：createRunState -> createRunJsTools -> buildSystemPrompt -> generateText(recordStepFinish) -> buildRunResult。
  */
-export function requestedCalls(run: AgentRunResult): number {
-  return run.steps.reduce((total, step) => total + step.toolCalls, 0);
+export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
+  const { cwd, prompt, maxSteps = 40, verbose = false } = options;
+  const runner = new QuickJsRunner(cwd, options.extraTools);
+  const state = createRunState();
+  const tools = createRunJsTools(runner, state);
+
+  try {
+    const result = await generateText({
+      model: localModel,
+      system: buildSystemPrompt(options),
+      prompt,
+      tools,
+      stopWhen: stepCountIs(maxSteps),
+      onStepStart: ({ stepNumber }) => {
+        state.currentStep = stepNumber;
+        state.stepStartMs = performance.now();
+        state.currentStepToolMs = 0;
+      },
+      onStepFinish: (event) => {
+        recordStepFinish(event, state, verbose);
+      },
+    });
+
+    return buildRunResult(cwd, state, result.finishReason, result.text);
+  } finally {
+    await runner.close();
+  }
 }
 
-/**
- * 拼装 Agent 系统提示词：声明唯一工具 run_js、沙箱内可用 JS 接口、调度与质量规则，以及可选领域工具说明。
- */
-export function buildSystemPrompt(options: RunAgentOptions): string {
+/** 初始化单次会话的运行期统计状态容器。 */
+function createRunState(): RunState {
+  return {
+    runStart: performance.now(),
+    steps: [],
+    toolCalls: [],
+    innerHelperCalls: {
+      read: 0,
+      write: 0,
+      edit: 0,
+      bash: 0,
+      list_tools: 0,
+      call_tool: 0,
+    },
+    currentStep: 0,
+    stepStartMs: performance.now(),
+    currentStepToolMs: 0,
+    toolErrors: 0,
+  };
+}
+
+/** 构造暴露给大模型的唯一工具 `run_js`，将脚本交由 QuickJsRunner 执行并累加统计。 */
+function createRunJsTools(runner: QuickJsRunner, state: RunState) {
+  return {
+    run_js: tool({
+      description:
+        'Run an async JavaScript function body in a fresh QuickJS WASM sandbox. Use await tools.read/write/edit/bash, then return a value or log output.',
+      inputSchema: z.object({
+        code: z.string().describe('JavaScript source code to execute'),
+        timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
+      }),
+      execute: async ({ code, timeout }, { abortSignal }) => {
+        const timeoutSec = timeout && Number.isFinite(timeout) && timeout > 0 ? timeout : 60;
+        const res = await runner.run(code, timeoutSec, abortSignal);
+        state.currentStepToolMs += res.durationMs;
+        for (const [k, v] of Object.entries(res.innerCalls)) {
+          state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
+        }
+        const ok = res.exitCode === 0;
+        if (!ok) state.toolErrors++;
+        state.toolCalls.push({
+          step: state.currentStep,
+          toolName: 'run_js',
+          durationMs: res.durationMs,
+          ok,
+          ...(ok ? {} : { error: `JavaScript exited with code ${res.exitCode}` }),
+          innerCalls: res.innerCalls,
+        });
+        return `Exit code: ${res.exitCode}\n\n${res.output}`;
+      },
+    }),
+  };
+}
+
+/** 拼装系统提示词：声明唯一工具 run_js、沙箱内 JS 接口、调度与质量规则，以及可选外部工具说明。 */
+function buildSystemPrompt(options: RunAgentOptions): string {
   const { cwd, extraTools = [], deferDomainSchemas, extraInstructions } = options;
   const sections = [
     'You are a coding assistant running inside myHelper.',
@@ -124,137 +144,75 @@ export function buildSystemPrompt(options: RunAgentOptions): string {
   return sections.join('\n');
 }
 
-/**
- * 启动一次完整的 Agent 会话：创建 QuickJS 沙箱运行器、注册唯一 run_js 工具、驱动多轮推理并汇总指标，结束时回收 Worker。
- */
-export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
-  const { cwd, prompt, maxSteps = 40, verbose = false } = options;
-  const runner = new QuickJsRunner(cwd, options.extraTools);
+/** 记录单轮推理结束后的耗时与 Token 指标，并在开启 verbose 时打印进度。 */
+function recordStepFinish(event: StepResult<ToolSet>, state: RunState, verbose: boolean) {
+  const wallMs = Math.round(performance.now() - state.stepStartMs);
+  const toolExecMs = state.currentStepToolMs;
+  const llmMs = Math.max(0, wallMs - toolExecMs);
+  const inputTokens = event.usage.inputTokens ?? 0;
+  const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
+  const outputTokens = event.usage.outputTokens ?? 0;
+  const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
+  const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
+  const toolNames = event.toolCalls.map((tc) => tc.toolName);
 
-  const runStart = performance.now();
-  const steps: StepMetric[] = [];
-  const toolCalls: ToolCallMetric[] = [];
-  const innerHelperCalls: Record<string, number> = {
-    read: 0,
-    write: 0,
-    edit: 0,
-    bash: 0,
-    list_tools: 0,
-    call_tool: 0,
-  };
+  state.steps.push({
+    stepNumber: event.stepNumber,
+    wallMs,
+    toolExecMs,
+    llmMs,
+    finishReason: event.finishReason,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    reasoningTokens,
+    textTokens,
+    toolCalls: event.toolCalls.length,
+    toolNames,
+  });
 
-  let currentStep = 0;
-  let stepStartMs = performance.now();
-  let currentStepToolMs = 0;
-  let toolErrors = 0;
-
-  const tools = {
-    run_js: tool({
-      description:
-        'Run an async JavaScript function body in a fresh QuickJS WASM sandbox. Use await tools.read/write/edit/bash, then return a value or log output.',
-      inputSchema: z.object({
-        code: z.string().describe('JavaScript source code to execute'),
-        timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
-      }),
-      execute: async ({ code, timeout }, { abortSignal }) => {
-        const timeoutSec = timeout && Number.isFinite(timeout) && timeout > 0 ? timeout : 60;
-        const res = await runner.run(code, timeoutSec, abortSignal);
-        currentStepToolMs += res.durationMs;
-        for (const [k, v] of Object.entries(res.innerCalls)) {
-          innerHelperCalls[k] = (innerHelperCalls[k] ?? 0) + v;
-        }
-        const ok = res.exitCode === 0;
-        if (!ok) toolErrors++;
-        toolCalls.push({
-          step: currentStep,
-          toolName: 'run_js',
-          durationMs: res.durationMs,
-          ok,
-          ...(ok ? {} : { error: `JavaScript exited with code ${res.exitCode}` }),
-          innerCalls: res.innerCalls,
-        });
-        return `Exit code: ${res.exitCode}\n\n${res.output}`;
-      },
-    }),
-  };
-
-  try {
-    const result = await generateText({
-      model: localModel,
-      system: buildSystemPrompt(options),
-      prompt,
-      tools,
-      stopWhen: stepCountIs(maxSteps),
-      onStepStart: ({ stepNumber }) => {
-        currentStep = stepNumber;
-        stepStartMs = performance.now();
-        currentStepToolMs = 0;
-      },
-      onStepFinish: (event) => {
-        const wallMs = Math.round(performance.now() - stepStartMs);
-        const toolExecMs = currentStepToolMs;
-        const llmMs = Math.max(0, wallMs - toolExecMs);
-        const inputTokens = event.usage.inputTokens ?? 0;
-        const cacheReadTokens = event.usage.inputTokenDetails?.cacheReadTokens ?? 0;
-        const outputTokens = event.usage.outputTokens ?? 0;
-        const reasoningTokens = event.usage.outputTokenDetails?.reasoningTokens ?? 0;
-        const textTokens = event.usage.outputTokenDetails?.textTokens ?? 0;
-        const toolNames = event.toolCalls.map((tc) => tc.toolName);
-
-        steps.push({
-          stepNumber: event.stepNumber,
-          wallMs,
-          toolExecMs,
-          llmMs,
-          finishReason: event.finishReason,
-          inputTokens,
-          cacheReadTokens,
-          outputTokens,
-          reasoningTokens,
-          textTokens,
-          toolCalls: event.toolCalls.length,
-          toolNames,
-        });
-
-        if (verbose) {
-          console.log(
-            `[step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
-          );
-        }
-      },
-    });
-
-    const wallTimeMs = Math.round(performance.now() - runStart);
-    const toolTimeMs = steps.reduce((acc, s) => acc + s.toolExecMs, 0);
-    const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);
-    const inputTokens = steps.reduce((acc, s) => acc + s.inputTokens, 0);
-    const cacheReadTokens = steps.reduce((acc, s) => acc + s.cacheReadTokens, 0);
-    const outputTokens = steps.reduce((acc, s) => acc + s.outputTokens, 0);
-    const reasoningTokens = steps.reduce((acc, s) => acc + s.reasoningTokens, 0);
-    const textTokens = steps.reduce((acc, s) => acc + s.textTokens, 0);
-
-    return {
-      model: OMLX_MODEL,
-      cwd,
-      wallTimeMs,
-      llmTimeMs,
-      toolTimeMs,
-      stepCount: steps.length,
-      totalToolCalls: toolCalls.length,
-      innerHelperCalls,
-      toolErrors,
-      inputTokens,
-      cacheReadTokens,
-      outputTokens,
-      reasoningTokens,
-      textTokens,
-      totalTokens: inputTokens + outputTokens,
-      finalFinishReason: result.finishReason,
-      finalText: result.text,
-      steps,
-      toolCalls,
-    };
-  } finally {
-    await runner.close();
+  if (verbose) {
+    console.error(
+      `[step ${event.stepNumber + 1}] ${(wallMs / 1000).toFixed(2)}s (llm=${(llmMs / 1000).toFixed(2)}s tool=${(toolExecMs / 1000).toFixed(2)}s) | in=${inputTokens} (cache=${cacheReadTokens}) out=${outputTokens} | tools=[${toolNames.join(', ')}]`
+    );
   }
+}
+
+/** 汇总所有轮次指标，生成最终返回给调用方的 AgentRunResult。 */
+function buildRunResult(
+  cwd: string,
+  state: RunState,
+  finalFinishReason: string,
+  finalText: string
+): AgentRunResult {
+  const wallTimeMs = Math.round(performance.now() - state.runStart);
+  const toolTimeMs = state.steps.reduce((acc, s) => acc + s.toolExecMs, 0);
+  const llmTimeMs = Math.max(0, wallTimeMs - toolTimeMs);
+  const inputTokens = state.steps.reduce((acc, s) => acc + s.inputTokens, 0);
+  const cacheReadTokens = state.steps.reduce((acc, s) => acc + s.cacheReadTokens, 0);
+  const outputTokens = state.steps.reduce((acc, s) => acc + s.outputTokens, 0);
+  const reasoningTokens = state.steps.reduce((acc, s) => acc + s.reasoningTokens, 0);
+  const textTokens = state.steps.reduce((acc, s) => acc + s.textTokens, 0);
+
+  return {
+    model: OMLX_MODEL,
+    cwd,
+    wallTimeMs,
+    llmTimeMs,
+    toolTimeMs,
+    stepCount: state.steps.length,
+    totalToolCalls: state.toolCalls.length,
+    innerHelperCalls: state.innerHelperCalls,
+    toolErrors: state.toolErrors,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    reasoningTokens,
+    textTokens,
+    totalTokens: inputTokens + outputTokens,
+    finalFinishReason,
+    finalText,
+    steps: state.steps,
+    toolCalls: state.toolCalls,
+  };
 }

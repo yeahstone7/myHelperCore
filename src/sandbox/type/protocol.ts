@@ -5,8 +5,10 @@ export interface RunMessage {
   type: 'run';
   runId: number;
   code: string;
+  /** 允许回传的最大 UTF-8 字节数。 */
   maxBytes: number;
   maxLines: number;
+  /** 单次脚本超时时间（毫秒）。 */
   timeoutMs: number;
 }
 
@@ -25,6 +27,7 @@ export interface ReplyMessage {
   runId: number;
   id: number;
   ok: boolean;
+  /** ok 为 true 时为 JSON 序列化后的结果字符串；为 false 时为错误消息文本。 */
   payload: string;
 }
 
@@ -32,6 +35,7 @@ export interface ReplyMessage {
 export interface DoneMessage {
   type: 'done';
   runId: number;
+  /** 退出码：0 表示成功，1 表示语法/运行错误，124 表示超时。 */
   exitCode: number;
   output: string;
 }

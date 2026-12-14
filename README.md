@@ -6,12 +6,18 @@
 
 ```text
 src/
+├── type/
+│   ├── agent.ts          # Agent 配置、步骤与结果类型定义
+│   └── tools.ts          # 宿主工具入参/出参与领域工具类型定义
 ├── index.ts              # CLI 入口
 ├── model.ts              # OpenAI-compatible / oMLX 模型接入（读取 .env）
+├── metrics.ts            # 跨文件共享的运行指标辅助函数
 ├── agent.ts              # Agent 主循环、系统提示词与指标统计
-├── tools.ts              # 宿主基础工具（read / write / edit / bash）与领域工具接口
+├── tools.ts              # 宿主基础工具实现（read / write / edit / bash）
 └── sandbox/
-    ├── protocol.ts       # 主线程 <-> Worker 通信协议
+    ├── type/
+    │   ├── protocol.ts   # 主线程 <-> Worker 通信协议类型
+    │   └── runtime.ts    # QuickJS 沙箱运行期内部类型
     ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
     └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
 tests/
