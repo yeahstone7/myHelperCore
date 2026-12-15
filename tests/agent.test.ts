@@ -12,6 +12,7 @@ import { InMemoryEventBus } from '../src/event/bus.ts';
 import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';
 import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
+import { createSkillFeature } from '../src/skill/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;
@@ -437,15 +438,16 @@ test('event, context, producer, and consumer layers compose cleanly through cont
   );
 });
 
-test('runAgent supports alwaysActive and on-demand SkillSnippets driven by events', async (t) => {
+test('runAgent supports standalone SkillFeature via generic snippet events and domain tools', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'myhelper-skill-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
 
   const activateCode = 'return await tools.call("skill__activate", { name: "security-audit" })';
+  const deactivateCode = 'return await tools.call("skill__deactivate", { name: "security-audit" })';
   let round = 0;
   let round0SystemText = '';
 
-  // 验证预装 Skill 进首轮 system 前缀，按需 Skill 激活后仅以 timeline 消息追加且不破坏首轮 system 前缀
+  // 验证 3 轮闭环：第 0 轮仅见预装 Skill 与轻量目录 -> 激活后第 1 轮见正文且系统前缀不变 -> 卸载后第 2 轮正文移出上下文
   t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     const step = round++;
     const sysText = String(request.prompt[0]?.content ?? '');
@@ -453,11 +455,20 @@ test('runAgent supports alwaysActive and on-demand SkillSnippets driven by event
     if (step === 0) {
       round0SystemText = sysText;
       assert.match(sysText, /<skill name="coding-style"/);
-      assert.match(sysText, /security-audit: Inspect security risks/);
+      assert.match(sysText, /<skills>[\s\S]*security-audit: Inspect security risks[\s\S]*<\/skills>/);
+      assert.match(sysText, /skill__activate/);
       assert.doesNotMatch(sysText, /SECRET_AUDIT_CHECKLIST/);
+    } else if (step === 1) {
+      assert.equal(sysText, round0SystemText);
+      const lastContent = request.prompt.at(-1)?.content;
+      const lastText = Array.isArray(lastContent)
+        ? lastContent.map((part) => ('text' in part ? part.text : '')).join('')
+        : String(lastContent ?? '');
+      assert.match(lastText, /<skill name="security-audit"/);
+      assert.match(lastText, /SECRET_AUDIT_CHECKLIST/);
     } else {
       assert.equal(sysText, round0SystemText);
-      assert.match(JSON.stringify(request.prompt.at(-1)), /SECRET_AUDIT_CHECKLIST/);
+      assert.doesNotMatch(JSON.stringify(request.prompt), /SECRET_AUDIT_CHECKLIST/);
     }
 
     const parts: StreamPart[] =
@@ -479,52 +490,75 @@ test('runAgent supports alwaysActive and on-demand SkillSnippets driven by event
               },
             },
           ]
-        : [
-            { type: 'stream-start', warnings: [] },
-            { type: 'text-start', id: 't1' },
-            { type: 'text-delta', id: 't1', delta: 'audited' },
-            { type: 'text-end', id: 't1' },
-            {
-              type: 'finish',
-              finishReason: { unified: 'stop', raw: 'stop' },
-              usage: {
-                inputTokens: { total: 8, noCache: 3, cacheRead: 5, cacheWrite: 0 },
-                outputTokens: { total: 2, text: 2, reasoning: 0 },
+        : step === 1
+          ? [
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolName: 'run_js',
+                toolCallId: 's2',
+                input: JSON.stringify({ code: deactivateCode }),
               },
-            },
-          ];
+              {
+                type: 'finish',
+                finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+                usage: {
+                  inputTokens: { total: 8, noCache: 3, cacheRead: 5, cacheWrite: 0 },
+                  outputTokens: { total: 2, text: 0, reasoning: 2 },
+                },
+              },
+            ]
+          : [
+              { type: 'stream-start', warnings: [] },
+              { type: 'text-start', id: 't1' },
+              { type: 'text-delta', id: 't1', delta: 'audited' },
+              { type: 'text-end', id: 't1' },
+              {
+                type: 'finish',
+                finishReason: { unified: 'stop', raw: 'stop' },
+                usage: {
+                  inputTokens: { total: 7, noCache: 2, cacheRead: 5, cacheWrite: 0 },
+                  outputTokens: { total: 2, text: 2, reasoning: 0 },
+                },
+              },
+            ];
     return makeModelStream(parts);
   });
 
   const bus = new InMemoryEventBus();
+  const skillFeature = createSkillFeature([
+    {
+      name: 'coding-style',
+      description: 'Style rule',
+      content: 'Always comment functions.',
+      alwaysActive: true,
+    },
+    {
+      name: 'security-audit',
+      description: 'Inspect security risks',
+      content: 'SECRET_AUDIT_CHECKLIST: check auth and inputs.',
+    },
+  ]);
   const result = await runAgent({
     cwd,
     prompt: 'Audit this repo.',
-    maxSteps: 2,
+    maxSteps: 3,
     eventBus: bus,
-    skills: [
-      {
-        name: 'coding-style',
-        description: 'Style rule',
-        content: 'Always comment functions.',
-        alwaysActive: true,
-      },
-      {
-        name: 'security-audit',
-        description: 'Inspect security risks',
-        content: 'SECRET_AUDIT_CHECKLIST: check auth and inputs.',
-      },
-    ],
+    features: [skillFeature],
   });
 
   assert.equal(result.finalText, 'audited');
-  assert.equal(result.innerHelperCalls.call_tool, 1);
+  assert.equal(result.innerHelperCalls.call_tool, 2);
   assert.deepEqual(
     bus.getHistory().map((e) => e.type),
     [
-      'skill.activated',
+      'snippet.upserted',
+      'snippet.upserted',
       'user.message',
-      'skill.activated',
+      'snippet.upserted',
+      'tool.completed',
+      'model.step.completed',
+      'snippet.removed',
       'tool.completed',
       'model.step.completed',
       'model.step.completed',

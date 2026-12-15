@@ -3,7 +3,7 @@ import type { ToolExecutionRecord } from './consumer.ts';
 import type { SnippetSlot } from './context.ts';
 
 /** 领域事件发射来源标签，用于追踪事件归属与审计。 */
-export type EventSourceTag = 'user' | 'producer' | 'consumer' | 'context' | 'system';
+export type EventSourceTag = 'user' | 'producer' | 'consumer' | 'context' | 'feature' | 'system';
 
 /** 所有领域事件共享的公共信封字段。 */
 export interface BaseAgentEvent {
@@ -53,23 +53,28 @@ export interface ToolCompletedEvent extends BaseAgentEvent {
   };
 }
 
-/** 激活或更新某项 Skill 技能的语义事件。 */
-export interface SkillActivatedEvent extends BaseAgentEvent {
-  type: 'skill.activated';
+/** 新增或原地更新通用语义块 Snippet 的领域事件（按 id 幂等更新，供任意扩展特性复用）。 */
+export interface SnippetUpsertedEvent extends BaseAgentEvent {
+  type: 'snippet.upserted';
   payload: {
-    name: string;
-    description?: string;
-    content: string;
-    /** 渲染槽位：静态预装可用 instruction，中途动态激活默认 timeline 以保 KV Cache。 */
+    /** 单元唯一标识（同 id 再次写入时原地覆盖，并作为 snippet.removed 的卸载键）。 */
+    id: string;
+    /** 渲染槽位：预装静态块可用 instruction，会话中途动态注入默认 timeline 以保 KV Cache。 */
     slot?: SnippetSlot;
+    /** 外层 XML 边界标签名（如 rules、memory、summary）。 */
+    tag: string;
+    /** 可选：附加到开标签上的属性键值对。 */
+    attrs?: Record<string, string>;
+    content: string;
   };
 }
 
-/** 卸载某项已激活 Skill 技能的语义事件。 */
-export interface SkillDeactivatedEvent extends BaseAgentEvent {
-  type: 'skill.deactivated';
+/** 按唯一标识移除已有 Snippet 的领域事件。 */
+export interface SnippetRemovedEvent extends BaseAgentEvent {
+  type: 'snippet.removed';
   payload: {
-    name: string;
+    /** 待卸载的 Snippet 唯一标识。 */
+    id: string;
   };
 }
 
@@ -88,8 +93,8 @@ export type AgentEvent =
   | UserMessageEvent
   | ModelStepCompletedEvent
   | ToolCompletedEvent
-  | SkillActivatedEvent
-  | SkillDeactivatedEvent
+  | SnippetUpsertedEvent
+  | SnippetRemovedEvent
   | SessionEndedEvent;
 
 /** 事件监听器签名；返回 Promise 时发射端会 await 等待其处理完成，保证轮次屏障。 */

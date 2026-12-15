@@ -13,18 +13,6 @@ export type AgentPromptInput =
       prompt?: never;
     };
 
-/** Skill 技能定义契约：支持静态预装或会话中途按需激活为 SkillSnippet。 */
-export interface SkillSpec {
-  /** 技能唯一名称（用作激活参数与 Snippet ID 键）。 */
-  name: string;
-  /** 简短用途说明，暴露给模型用于按需检索与决策是否激活。 */
-  description: string;
-  /** 技能完整指令正文，激活后以 SkillSnippet 注入上下文。 */
-  content: string;
-  /** 为 true 时在会话启动即写入 instruction 稳定前缀槽位；默认 false（按需激活入 timeline 保 KV Cache）。 */
-  alwaysActive?: boolean;
-}
-
 /** Snippet 渲染槽位：instruction 拼入稳定系统指令前缀，timeline 按时间顺序渲染为 ModelMessage[]。 */
 export type SnippetSlot = 'instruction' | 'timeline';
 
@@ -62,21 +50,14 @@ export interface TurnSnippet extends BaseSnippet {
   toolResults: ToolResultPart[];
 }
 
-/** 技能上下文单元：可预装在 instruction 槽位，或中途动态激活/卸载在 timeline 槽位。 */
-export interface SkillSnippet extends BaseSnippet {
-  kind: 'skill';
-  name: string;
-  description?: string;
+/** 通用语义文本块单元：承载任意扩展特性（规则、目录、记忆、摘要等）注入的结构化片段。 */
+export interface BlockSnippet extends BaseSnippet {
+  kind: 'block';
+  /** 外层 XML 边界标签名（如 rules、memory、summary）。 */
+  tag: string;
+  /** 可选：渲染到开标签上的属性键值对（如 name、description）。 */
+  attrs?: Record<string, string>;
   content: string;
-}
-
-/** 预留：上下文压缩折叠后生成的历史摘要单元。 */
-export interface SummarySnippet extends BaseSnippet {
-  kind: 'summary';
-  slot: 'timeline';
-  content: string;
-  /** 该摘要所覆盖的原始轮次编号列表。 */
-  coveredSteps?: number[];
 }
 
 /** 上下文层维护的全部基本单元联合类型。 */
@@ -84,8 +65,7 @@ export type ContextSnippet =
   | InstructionSnippet
   | MessageSnippet
   | TurnSnippet
-  | SkillSnippet
-  | SummarySnippet;
+  | BlockSnippet;
 
 /** 单轮生产所需的全部上下文原材料，由原材料层将当前 Snippet[] 投影渲染得出。 */
 export interface StepMaterial {

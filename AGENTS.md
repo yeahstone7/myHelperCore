@@ -12,19 +12,20 @@
 
 ### 2.1 全局契约放 `src/contract/`，局部类型放同目录 `type/`
 - **全局跨层契约（`src/contract/`）**：所有跨层、跨场景通用的核心抽象接口与公共类型统一放 `src/contract/`（含架构规范文档 `src/contract/README.md` 与聚合入口 `src/contract/index.ts`），零运行时代码、零外部实现依赖。
-- **局部实现类型（`<module>/type/`）**：仅属于某个具体实现的构造配置或内部协议类型放到同级目录的 `type/` 文件夹下（如 `src/event/type/`、`src/context/type/`、`src/producer/type/`、`src/consumer/type/`、`src/consumer/sandbox/type/`、`base/type/`）。
+- **局部实现类型（`<module>/type/`）**：仅属于某个具体实现的构造配置或内部协议类型放到同级目录的 `type/` 文件夹下（如 `src/event/type/`、`src/context/type/`、`src/producer/type/`、`src/consumer/type/`、`src/consumer/sandbox/type/`、`src/skill/type/`、`base/type/`）。
 - 契约与 `type/` 目录下均只放纯类型声明，不放运行时函数实现；引用类型时统一使用 `import type { ... }`。
 
-### 2.2 四层契约解耦（事件源 / 原材料 / 生产 / 消费）
+### 2.2 四层契约解耦与可插拔特性（事件源 / 原材料 / 生产 / 消费 + Feature）
 - 详细架构、闭环时序、契约不变式与多场景扩展指南见 `src/contract/README.md`。
-- `src/event/`（事件源层）：定义领域事件 Zod Schema（`schema.ts`）与 `InMemoryEventBus`（`bus.ts`），支持 `await emit` 同步屏障与按类型订阅，仅向内依赖 `src/contract/`。
-- `src/context/`（原材料层）：实现 `AgentContext`（`snippet-context.ts`、`code-mode.ts`），主动 `attach(eventSource)` 订阅领域事件并聚合为 `ContextSnippet[]`（含消息、轮次与 Skill），在 `prepare()` 时按 `instruction` / `timeline` 槽位投影渲染，仅向内依赖 `src/contract/`。
+- `src/event/`（事件源层）：定义通用领域事件 Zod Schema（`schema.ts`）与 `InMemoryEventBus`（`bus.ts`），支持 `await emit` 同步屏障与按类型订阅，仅向内依赖 `src/contract/`。
+- `src/context/`（原材料层）：实现 `AgentContext`（`snippet-context.ts`、`code-mode.ts`），主动 `attach(eventSource)` 订阅领域事件并聚合为 `ContextSnippet[]`（含指令、消息、轮次与通用 `BlockSnippet`），在 `prepare()` 时按 `instruction` / `timeline` 槽位投影渲染，仅向内依赖 `src/contract/`。
 - `src/producer/`（生产层）：实现 `AgentProducer`，内置完整多轮 `AgentLoop`、单步流式推理与指标汇总，订阅 `tool.completed` 统计并向总线发射 `model.step.completed` / `session.ended`，仅向内依赖 `src/contract/`。
-- `src/consumer/`（消费层）：实现 `StreamConsumer`，承接一切由模型输出驱动的副作用（终端展示 `console.ts`、组合广播 `composite.ts`、工具调用 `tool-call.ts`、`run_js` 代码执行 `run-js.ts`、按需技能工具 `skill-tools.ts` 及隔离沙箱 `sandbox/`），通过 `EventEmitter` 发射 `tool.completed` / `skill.*` 领域事件，仅向内依赖 `src/contract/`。
-- 四层目录之间**严格零横向依赖**；顶层装配入口（`src/agent.ts`、`base/agent.ts` 或未来新场景入口）负责将四层具体实现拼装运行并在 `finally` 中调用 `flush` / `close` / `detach` 收尾。
+- `src/consumer/`（消费层）：实现 `StreamConsumer`，承接一切由模型输出驱动的副作用（终端展示 `console.ts`、组合广播 `composite.ts`、工具调用 `tool-call.ts`、`run_js` 代码执行 `run-js.ts` 及隔离沙箱 `sandbox/`），通过 `EventEmitter` 发射 `tool.completed` 领域事件，仅向内依赖 `src/contract/`。
+- 独立特性模块（如 `src/skill/`）：面向 `AgentFeature` 契约编程，借助通用事件（`snippet.upserted` / `snippet.removed`）与 `DomainToolSpec` 完成上下文注入与动态工具扩展；Core 严禁硬编码具体上层特性。
+- 四层及独立特性目录之间**严格零横向依赖**；顶层装配入口（`src/agent.ts`、`base/agent.ts` 或未来新场景入口）负责拼装四层与 `features` 并在 `finally` 中统一 `flush` / `close` / 逆序解绑收尾。
 
 ### 2.3 定义类文件（工具原语、共享方法、模型配置等）
-- 如 `src/tools.ts`、`src/metrics.ts`、`src/model.ts` 及 `src/event/`、`src/context/`、`src/consumer/` 下的实现文件。
+- 如 `src/tools.ts`、`src/metrics.ts`、`src/feature.ts`、`src/model.ts` 及 `src/event/`、`src/context/`、`src/consumer/`、`src/skill/` 下的实现文件。
 - 允许在一个文件内并排声明和导出多个函数、类或常量。
 - **跨文件共享函数抽离**：被 2 个及以上文件共同引用的函数，单独抽到定义类/工具类文件中导出（不挂在流程类文件上）。
 

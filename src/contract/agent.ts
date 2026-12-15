@@ -1,6 +1,7 @@
 import type { StreamConsumer } from './consumer.ts';
-import type { AgentPromptInput, SkillSpec } from './context.ts';
+import type { AgentPromptInput } from './context.ts';
 import type { EventBus } from './event.ts';
+import type { AgentFeature } from './feature.ts';
 import type { DomainToolSpec } from './tools.ts';
 
 /** 不同场景 Agent 共享的顶层运行配置契约。 */
@@ -12,8 +13,8 @@ export type RunAgentOptions = AgentPromptInput & {
   verbose?: boolean;
   /** 运行期动态接入的外部/领域工具列表（如业务 API 或 MCP 工具）。 */
   extraTools?: DomainToolSpec[];
-  /** 可选：供本会话预装或按需激活的 Skill 技能列表。 */
-  skills?: SkillSpec[];
+  /** 可选：挂载到本会话的可插拔扩展特性列表（通过事件总线与领域工具与 Core 协作）。 */
+  features?: AgentFeature[];
   /** 为 true 时不在系统提示词展开外部工具 Schema，改由模型按需发现。 */
   deferDomainSchemas?: boolean;
   /** 可选：追加到系统提示词末尾的额外约束指令。 */

@@ -5,30 +5,43 @@ import { SnippetContext } from '../src/context/snippet-context.ts';
 import type { AgentEvent } from '../src/contract/event.ts';
 import { InMemoryEventBus } from '../src/event/bus.ts';
 import { validateAgentEvent } from '../src/event/schema.ts';
+import { attachFeatures } from '../src/feature.ts';
 
 test('event schema validates valid domain events and rejects malformed payloads', () => {
   const valid = validateAgentEvent({
-    type: 'skill.activated',
-    source: 'consumer',
+    type: 'snippet.upserted',
+    source: 'feature',
     timestamp: Date.now(),
     payload: {
-      name: 'code-review',
-      description: 'Review code carefully',
+      id: 'rule:code-review',
+      tag: 'rule',
+      attrs: { name: 'code-review', scope: 'pr' },
       content: 'Always check edge cases.',
       slot: 'timeline',
     },
   });
-  assert.equal(valid.type, 'skill.activated');
+  assert.equal(valid.type, 'snippet.upserted');
 
   assert.throws(
     () =>
       validateAgentEvent({
-        type: 'skill.activated',
-        source: 'consumer',
+        type: 'snippet.upserted',
+        source: 'feature',
         timestamp: Date.now(),
-        payload: { name: '', content: 'missing name' },
+        payload: { id: '', tag: 'rule', content: 'missing id' },
       }),
     /too_small|>=1/i
+  );
+
+  assert.throws(
+    () =>
+      validateAgentEvent({
+        type: 'snippet.upserted',
+        source: 'feature',
+        timestamp: Date.now(),
+        payload: { id: 'bad-tag', tag: '123-invalid', content: 'bad xml tag' },
+      }),
+    /Invalid|string/i
   );
 
   assert.throws(
@@ -63,34 +76,39 @@ test('InMemoryEventBus enforces await barrier order, typed filtering, unsubscrib
     await delay(15);
     order.push(`all:${event.type}`);
   });
-  const unsubSkill = bus.on('skill.activated', (event) => {
-    order.push(`skill:${event.payload.name}`);
+  const unsubUpsert = bus.on('snippet.upserted', (event) => {
+    order.push(`upsert:${event.payload.id}`);
   });
 
   await bus.emit({
-    type: 'skill.activated',
-    source: 'system',
+    type: 'snippet.upserted',
+    source: 'feature',
     timestamp: Date.now(),
-    payload: { name: 'a', content: 'body-a' },
+    payload: { id: 'note:a', tag: 'note', content: 'body-a' },
   });
   order.push('after-emit-1');
 
-  unsubSkill();
+  unsubUpsert();
   await bus.emit({
-    type: 'skill.deactivated',
-    source: 'system',
+    type: 'snippet.removed',
+    source: 'feature',
     timestamp: Date.now(),
-    payload: { name: 'a' },
+    payload: { id: 'note:a' },
   });
 
-  assert.deepEqual(order, ['all:skill.activated', 'skill:a', 'after-emit-1', 'all:skill.deactivated']);
+  assert.deepEqual(order, [
+    'all:snippet.upserted',
+    'upsert:note:a',
+    'after-emit-1',
+    'all:snippet.removed',
+  ]);
   assert.deepEqual(
     bus.getHistory().map((e: AgentEvent) => e.type),
-    ['skill.activated', 'skill.deactivated']
+    ['snippet.upserted', 'snippet.removed']
   );
 });
 
-test('SnippetContext aggregates user, turn, and skill events while preserving KV-cache prefix order', async () => {
+test('SnippetContext aggregates user, turn, and generic block snippets while preserving KV-cache prefix order', async () => {
   const bus = new InMemoryEventBus();
   const ctx = new SnippetContext({
     instructions: 'Base system instructions.',
@@ -98,12 +116,18 @@ test('SnippetContext aggregates user, turn, and skill events while preserving KV
   });
   const detach = ctx.attach(bus);
 
-  // 1. 预装静态 Skill（instruction 槽位）与初始用户消息
+  // 1. 预装静态 BlockSnippet（instruction 槽位）与初始用户消息
   await bus.emit({
-    type: 'skill.activated',
-    source: 'system',
+    type: 'snippet.upserted',
+    source: 'feature',
     timestamp: 1,
-    payload: { name: 'static-style', description: 'style', content: 'Use JSDoc.', slot: 'instruction' },
+    payload: {
+      id: 'rule:style',
+      slot: 'instruction',
+      tag: 'rule',
+      attrs: { name: 'static-style', note: 'quote "safe"' },
+      content: 'Use JSDoc.',
+    },
   });
   await bus.emit({
     type: 'user.message',
@@ -112,21 +136,30 @@ test('SnippetContext aggregates user, turn, and skill events while preserving KV
     payload: { messages: [{ role: 'user', content: 'start task' }] },
   });
 
-  // 2. 第 0 轮领料：静态 Skill 已在 instructions 中，时间线只有初始 user 消息
+  // 2. 第 0 轮领料：静态 BlockSnippet 已在 instructions 中，时间线只有初始 user 消息
   const mat0 = ctx.prepare(0);
   assert.match(mat0.instructions, /Base system instructions\./);
-  assert.match(mat0.instructions, /<skill name="static-style" description="style">\nUse JSDoc\.\n<\/skill>/);
+  assert.match(
+    mat0.instructions,
+    /<rule name="static-style" note="quote &quot;safe&quot;">\nUse JSDoc\.\n<\/rule>/
+  );
   assert.deepEqual(
     mat0.messages.map((m) => m.role),
     ['user']
   );
 
-  // 3. 第 0 轮执行期间：工具先完成并触发动态 Skill（timeline 槽位），随后模型本步完成
+  // 3. 第 0 轮执行期间：先触发动态 BlockSnippet（timeline 槽位），再完成工具与模型本步
   await bus.emit({
-    type: 'skill.activated',
-    source: 'consumer',
+    type: 'snippet.upserted',
+    source: 'feature',
     timestamp: 3,
-    payload: { name: 'audit', description: 'audit skill', content: 'Check security.', slot: 'timeline' },
+    payload: {
+      id: 'memo:audit',
+      slot: 'timeline',
+      tag: 'memo',
+      attrs: { topic: 'security' },
+      content: 'Check auth boundaries.',
+    },
   });
   await bus.emit({
     type: 'tool.completed',
@@ -139,7 +172,7 @@ test('SnippetContext aggregates user, turn, and skill events while preserving KV
           type: 'tool-result',
           toolCallId: 'c1',
           toolName: 'run_js',
-          output: { type: 'text', value: 'activated audit' },
+          output: { type: 'text', value: 'loaded memo' },
         },
         toolName: 'run_js',
         durationMs: 12,
@@ -167,30 +200,30 @@ test('SnippetContext aggregates user, turn, and skill events while preserving KV
     },
   });
 
-  // 4. 第 1 轮领料：instructions 前缀纹丝未动（保 KV Cache），动态 Skill 落在 Turn 0 之后
+  // 4. 第 1 轮领料：instructions 前缀纹丝未动（保 KV Cache），动态 Block 落在 Turn 0 之后
   const mat1 = ctx.prepare(1);
   assert.equal(mat1.instructions, mat0.instructions);
   assert.deepEqual(
     ctx.getSnippets().map((s) => s.id),
-    ['instruction:base', 'skill:static-style', 'message:1', 'turn:0', 'skill:audit']
+    ['instruction:base', 'rule:style', 'message:1', 'turn:0', 'memo:audit']
   );
   assert.deepEqual(
     mat1.messages.map((m) => m.role),
     ['user', 'assistant', 'tool', 'user']
   );
-  assert.match(String(mat1.messages[3]?.content), /<skill name="audit"/);
+  assert.match(String(mat1.messages[3]?.content), /<memo topic="security">\nCheck auth boundaries\.\n<\/memo>/);
 
-  // 5. 卸载动态 Skill 后，第 2 轮不再渲染该 SkillSnippet
+  // 5. 移除动态 BlockSnippet 后，第 2 轮不再渲染该单元
   await bus.emit({
-    type: 'skill.deactivated',
-    source: 'consumer',
+    type: 'snippet.removed',
+    source: 'feature',
     timestamp: 6,
-    payload: { name: 'audit' },
+    payload: { id: 'memo:audit' },
   });
   const mat2 = ctx.prepare(2);
   assert.deepEqual(
     ctx.getSnippets().map((s) => s.id),
-    ['instruction:base', 'skill:static-style', 'message:1', 'turn:0']
+    ['instruction:base', 'rule:style', 'message:1', 'turn:0']
   );
   assert.deepEqual(
     mat2.messages.map((m) => m.role),
@@ -198,4 +231,37 @@ test('SnippetContext aggregates user, turn, and skill events while preserving KV
   );
 
   detach();
+});
+
+test('attachFeatures detaches in LIFO order and rolls back on partial attach failure', async () => {
+  const bus = new InMemoryEventBus();
+  const events: string[] = [];
+
+  const detach = await attachFeatures(
+    [
+      { name: 'f1', attach: () => () => events.push('detach:f1') },
+      { name: 'f2', attach: () => () => events.push('detach:f2') },
+    ],
+    bus
+  );
+  detach();
+  assert.deepEqual(events, ['detach:f2', 'detach:f1']);
+
+  events.length = 0;
+  await assert.rejects(
+    attachFeatures(
+      [
+        { name: 'f1', attach: () => () => events.push('rollback:f1') },
+        {
+          name: 'f2',
+          attach: () => {
+            throw new Error('attach boom');
+          },
+        },
+      ],
+      bus
+    ),
+    /attach boom/
+  );
+  assert.deepEqual(events, ['rollback:f1']);
 });

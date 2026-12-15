@@ -2,7 +2,14 @@ import { z } from 'zod';
 import type { AgentEvent } from '../contract/event.ts';
 
 /** 事件发射来源标签校验 Schema。 */
-export const eventSourceTagSchema = z.enum(['user', 'producer', 'consumer', 'context', 'system']);
+export const eventSourceTagSchema = z.enum([
+  'user',
+  'producer',
+  'consumer',
+  'context',
+  'feature',
+  'system',
+]);
 
 /** Snippet 渲染槽位校验 Schema。 */
 export const snippetSlotSchema = z.enum(['instruction', 'timeline']);
@@ -71,24 +78,25 @@ export const toolCompletedEventSchema = z.object({
   }),
 });
 
-/** `skill.activated` 领域事件校验 Schema。 */
-export const skillActivatedEventSchema = z.object({
+/** `snippet.upserted` 领域事件校验 Schema。 */
+export const snippetUpsertedEventSchema = z.object({
   ...baseEnvelopeFields,
-  type: z.literal('skill.activated'),
+  type: z.literal('snippet.upserted'),
   payload: z.object({
-    name: z.string().min(1),
-    description: z.string().optional(),
-    content: z.string().min(1),
+    id: z.string().min(1),
     slot: snippetSlotSchema.optional(),
+    tag: z.string().regex(/^[a-zA-Z][\w-]*$/),
+    attrs: z.record(z.string(), z.string()).optional(),
+    content: z.string().min(1),
   }),
 });
 
-/** `skill.deactivated` 领域事件校验 Schema。 */
-export const skillDeactivatedEventSchema = z.object({
+/** `snippet.removed` 领域事件校验 Schema。 */
+export const snippetRemovedEventSchema = z.object({
   ...baseEnvelopeFields,
-  type: z.literal('skill.deactivated'),
+  type: z.literal('snippet.removed'),
   payload: z.object({
-    name: z.string().min(1),
+    id: z.string().min(1),
   }),
 });
 
@@ -108,8 +116,8 @@ export const agentEventSchema = z.discriminatedUnion('type', [
   userMessageEventSchema,
   modelStepCompletedEventSchema,
   toolCompletedEventSchema,
-  skillActivatedEventSchema,
-  skillDeactivatedEventSchema,
+  snippetUpsertedEventSchema,
+  snippetRemovedEventSchema,
   sessionEndedEventSchema,
 ]);
 

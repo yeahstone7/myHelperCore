@@ -10,23 +10,26 @@ import type {
   StreamConsumer,
   ToolCallInvocation,
   ToolExecutionOutcome,
+  Unsubscribe,
 } from '../src/contract/index.ts';
 import { InMemoryEventBus } from '../src/event/bus.ts';
+import { attachFeatures, collectFeatureTools } from '../src/feature.ts';
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
 
 /**
- * 主函数：装配传统 4 工具对照组的事件源、SnippetContext 与并行工具消费端，
+ * 主函数：装配传统 4 工具对照组的事件源、SnippetContext、可插拔特性与并行工具消费端，
  * 复用同一个 AiSdkAgentProducer 运行完整多轮会话，用于公平 A/B 对比。
- * 主流程：EventBus -> context.attach -> emit(user.message) -> AiSdkAgentProducer.produce -> cleanup。
+ * 主流程：EventBus -> collectFeatureTools -> context.attach -> attachFeatures -> emit(user.message) -> producer.produce -> cleanup。
  */
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
-  const { cwd, maxSteps = 40, verbose = false, extraTools = [], streamConsumer } = options;
+  const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 事件源层与原材料层：组装 4 工具 + 领域工具 Schema，并由 SnippetContext 主动订阅事件
+  // 1. 事件源层与原材料层：收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅
   const eventBus = options.eventBus ?? new InMemoryEventBus();
-  const context = createBaseContext(options);
+  const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
+  const context = createBaseContext({ ...options, extraTools });
   const detachContext = context.attach(eventBus);
 
   // 2. 消费层：组装并行 ToolCallConsumer（同轮多工具并发执行后按序发射 tool.completed）
@@ -42,8 +45,10 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     logPrefix: 'base step',
     initialInnerHelperCalls: { read: 0, write: 0, edit: 0, bash: 0 },
   });
+  let detachFeatures: Unsubscribe | undefined;
 
   try {
+    detachFeatures = await attachFeatures(features, eventBus);
     await eventBus.emit({
       type: 'user.message',
       source: 'user',
@@ -54,6 +59,7 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   } finally {
     await consumer.flush?.();
     await consumer.close?.();
+    detachFeatures?.();
     detachContext();
   }
 }
