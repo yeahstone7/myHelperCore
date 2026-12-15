@@ -3,6 +3,7 @@ import type {
   AgentContext,
   AgentProducer,
   AgentRunResult,
+  EventBus,
   StepMaterial,
   StreamConsumer,
   ToolExecutionRecord,
@@ -10,9 +11,9 @@ import type {
 import type { AgentProducerOptions, ProducerRunState, SingleStepOutput } from './type/producer.ts';
 
 /**
- * 基于 Vercel AI SDK 单步 streamText 的生产层实现：
- * 内置完整多轮 AgentLoop（领料 prepare -> 单步流式生产 -> 消费端落定工具结果 -> 回库 commit -> 指标汇总），
- * 严格面向 AgentContext 与 StreamConsumer 契约接口编程，不耦合任何具体上下文或消费者实现。
+ * 基于 Vercel AI SDK 单步 streamText 的事件驱动生产层实现：
+ * 协同 AgentContext、StreamConsumer 与 EventBus 驱动多轮 AgentLoop，
+ * 通过订阅 `tool.completed` 汇总工具指标，并在每步结束发射 `model.step.completed` 推进上下文聚合。
  */
 export class AiSdkAgentProducer implements AgentProducer {
   private readonly model: LanguageModel;
@@ -43,38 +44,75 @@ export class AiSdkAgentProducer implements AgentProducer {
   }
 
   /**
-   * 公开主入口：驱动完整多轮生产循环并在收敛或触顶后汇总产出 AgentRunResult。
-   * 主流程：createState -> loop(context.prepare -> runSingleStep -> drainToolResults -> context.commit -> recordStep) -> buildResult。
+   * 公开主入口：驱动完整多轮事件化生产循环，并在收敛或触顶后发射 session.ended 返回汇总指标。
+   * 主流程：subscribe(tool.completed) -> loop(prepare -> runSingleStep -> settleStep -> emit step.completed -> recordStep) -> emit(session.ended)。
    */
-  async produce(context: AgentContext, consumer: StreamConsumer): Promise<AgentRunResult> {
+  async produce(
+    context: AgentContext,
+    consumer: StreamConsumer,
+    eventBus: EventBus
+  ): Promise<AgentRunResult> {
     const state = this.createState();
+    const stepToolMsMap = new Map<number, number>();
     let finalFinishReason = 'other';
     let finalText = '';
 
-    for (let step = 0; step < this.maxSteps; step++) {
-      const stepStartMs = performance.now();
+    // 主动订阅消费层发射的 tool.completed 事件以自动累计工具耗时、错误与内部原语统计
+    const unsubscribeTools = eventBus.on('tool.completed', (event) => {
+      const addedMs = this.recordToolRecord(event.step, event.payload.record, state);
+      stepToolMsMap.set(event.step, (stepToolMsMap.get(event.step) ?? 0) + addedMs);
+    });
 
-      // 1. 向原材料层领料，并驱动单步模型流式生产，全部事件实时推入消费层
-      const material = await context.prepare(step);
-      const output = await this.runSingleStep(material, consumer);
+    try {
+      for (let step = 0; step < this.maxSteps; step++) {
+        const stepStartMs = performance.now();
 
-      // 2. 取回消费层在本步执行的工具记录并累加本步工具指标
-      const records = (await consumer.drainToolResults?.()) ?? [];
-      const toolExecMs = this.recordToolRecords(step, records, state);
-      this.recordStep(step, stepStartMs, toolExecMs, output, state);
+        // 1. 向原材料层领料并驱动单步流式模型推理，高频流分片直推消费层
+        const material = await context.prepare(step);
+        const output = await this.runSingleStep(material, consumer);
 
-      // 3. 将本轮模型回复与工具结果回库更新至原材料层
-      const toolResultParts = records.map((r) => r.resultPart);
-      context.commit(output.responseMessages, toolResultParts);
+        // 2. 等待消费层并行工具全部落定并发完 tool.completed，随后发射本步完成事件驱动 Context 封箱
+        await consumer.settleStep?.(step);
+        const toolCallNames = output.step.toolCalls.map((tc) => tc.toolName);
+        await eventBus.emit({
+          type: 'model.step.completed',
+          source: 'producer',
+          step,
+          timestamp: Date.now(),
+          payload: {
+            responseMessages: output.responseMessages,
+            finishReason: output.finishReason,
+            text: output.text,
+            usage: output.step.usage,
+            toolCallNames,
+          },
+        });
 
-      finalFinishReason = output.finishReason;
-      finalText = output.text;
+        // 3. 记录本步指标；若模型本步未尝试任何工具调用则自然收敛结束循环
+        const toolExecMs = stepToolMsMap.get(step) ?? 0;
+        this.recordStep(step, stepStartMs, toolExecMs, output, state);
+        finalFinishReason = output.finishReason;
+        finalText = output.text;
 
-      // 4. 若本轮无任何工具调用尝试，说明模型已收敛，结束生产循环
-      if (output.step.toolCalls.length === 0) break;
+        if (output.step.toolCalls.length === 0) break;
+      }
+
+      const result = this.buildResult(state, finalFinishReason, finalText);
+      await eventBus.emit({
+        type: 'session.ended',
+        source: 'producer',
+        timestamp: Date.now(),
+        payload: {
+          finishReason: result.finalFinishReason,
+          totalTokens: result.totalTokens,
+          stepCount: result.stepCount,
+        },
+      });
+
+      return result;
+    } finally {
+      unsubscribeTools();
     }
-
-    return this.buildResult(state, finalFinishReason, finalText);
   }
 
   /** 初始化单次生产的统计状态容器。 */
@@ -123,34 +161,29 @@ export class AiSdkAgentProducer implements AgentProducer {
     }
   }
 
-  /** 将消费层交回的本步工具执行记录汇总到状态容器，返回本步累计工具耗时（毫秒）。 */
-  private recordToolRecords(
+  /** 累加单次工具执行记录到生产状态容器，返回该次调用耗时（毫秒）。 */
+  private recordToolRecord(
     step: number,
-    records: ToolExecutionRecord[],
+    rec: ToolExecutionRecord,
     state: ProducerRunState
   ): number {
-    let toolExecMs = 0;
+    if (!rec.ok) state.toolErrors++;
+    state.toolCalls.push({
+      step,
+      toolName: rec.toolName,
+      durationMs: rec.durationMs,
+      ok: rec.ok,
+      ...(rec.error ? { error: rec.error } : {}),
+      ...(rec.innerCalls ? { innerCalls: rec.innerCalls } : {}),
+    });
 
-    for (const rec of records) {
-      toolExecMs += rec.durationMs;
-      if (!rec.ok) state.toolErrors++;
-      state.toolCalls.push({
-        step,
-        toolName: rec.toolName,
-        durationMs: rec.durationMs,
-        ok: rec.ok,
-        ...(rec.error ? { error: rec.error } : {}),
-        ...(rec.innerCalls ? { innerCalls: rec.innerCalls } : {}),
-      });
-
-      if (rec.innerCalls) {
-        for (const [k, v] of Object.entries(rec.innerCalls)) {
-          state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
-        }
+    if (rec.innerCalls) {
+      for (const [k, v] of Object.entries(rec.innerCalls)) {
+        state.innerHelperCalls[k] = (state.innerHelperCalls[k] ?? 0) + v;
       }
     }
 
-    return toolExecMs;
+    return rec.durationMs;
   }
 
   /** 记录单轮耗时、Token 明细与工具调用尝试，并在开启 verbose 时打印进度。 */

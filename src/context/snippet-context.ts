@@ -1,0 +1,248 @@
+import type { ModelMessage, ToolResultPart, ToolSet } from 'ai';
+import type {
+  AgentContext,
+  AgentPromptInput,
+  ContextSnippet,
+  EventSource,
+  ModelStepCompletedEvent,
+  SkillActivatedEvent,
+  SkillDeactivatedEvent,
+  SkillSnippet,
+  StepMaterial,
+  ToolCompletedEvent,
+  TurnSnippet,
+  Unsubscribe,
+  UserMessageEvent,
+} from '../contract/index.ts';
+import type { SnippetContextOptions } from './type/context.ts';
+
+/**
+ * 事件驱动的上下文聚合器（原材料层实现）：
+ * 主动订阅 EventSource，将用户消息、模型轮次、工具结果与技能事件聚合为 ContextSnippet[]，
+ * 并在每轮 prepare() 时按 instruction / timeline 槽位投影渲染为发给模型的 StepMaterial。
+ */
+export class SnippetContext implements AgentContext {
+  private readonly tools: ToolSet;
+  /** 有序上下文基本单元集合：所有领域事件最终均投影落盘在此处。 */
+  private readonly snippets: ContextSnippet[] = [];
+  /** 按轮次暂存本步已落定的工具结果，待 model.step.completed 到达时封箱成原子 TurnSnippet。 */
+  private readonly pendingToolResults = new Map<number, ToolResultPart[]>();
+  /** 暂存步内动态激活的 timeline 槽位 Skill，等本步 TurnSnippet 封箱后紧随追加以保护 KV Cache。 */
+  private readonly pendingAfterTurn: ContextSnippet[] = [];
+  /** 当前正在执行中的推理轮次编号（prepare 置位，model.step.completed 复位）。 */
+  private inFlightStep: number | null = null;
+  private detachCurrent?: Unsubscribe;
+  private messageSeq = 0;
+
+  /** 初始化上下文聚合器，将核心系统指令写入基础 InstructionSnippet。 */
+  constructor(options: SnippetContextOptions) {
+    this.tools = options.tools;
+    this.snippets.push({
+      id: 'instruction:base',
+      kind: 'instruction',
+      slot: 'instruction',
+      content: options.instructions,
+      createdAt: Date.now(),
+      source: 'context',
+    });
+  }
+
+  /** 主动订阅事件源并绑定全部领域事件聚合器；重复挂载时自动解绑旧订阅。 */
+  attach(source: EventSource): Unsubscribe {
+    this.detachCurrent?.();
+
+    const unsubscribers: Unsubscribe[] = [
+      source.on('user.message', (e) => this.onUserMessage(e)),
+      source.on('tool.completed', (e) => this.onToolCompleted(e)),
+      source.on('model.step.completed', (e) => this.onModelStepCompleted(e)),
+      source.on('skill.activated', (e) => this.onSkillActivated(e)),
+      source.on('skill.deactivated', (e) => this.onSkillDeactivated(e)),
+    ];
+
+    const detach: Unsubscribe = () => {
+      for (const unsub of unsubscribers) unsub();
+      if (this.detachCurrent === detach) {
+        this.detachCurrent = undefined;
+      }
+    };
+    this.detachCurrent = detach;
+
+    return detach;
+  }
+
+  /** 为第 step 轮将当前 Snippet[] 投影渲染为不可变的 StepMaterial 快照。 */
+  prepare(step: number): StepMaterial {
+    this.inFlightStep = step;
+    const { instructions, messages } = renderSnippets(this.snippets);
+
+    return {
+      instructions,
+      messages,
+      tools: this.tools,
+    };
+  }
+
+  /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于外部审计与持久化。 */
+  getSnippets(): readonly ContextSnippet[] {
+    return [...this.snippets];
+  }
+
+  /** 返回当前 timeline 槽位投影后的 ModelMessage 数组快照，便于测试与续聊读取。 */
+  getMessages(): ModelMessage[] {
+    return renderSnippets(this.snippets).messages;
+  }
+
+  /** 处理 user.message 事件：拷贝消息数组并封装为 MessageSnippet 追加到时间线。 */
+  private onUserMessage(event: UserMessageEvent): void {
+    this.snippets.push({
+      id: `message:${++this.messageSeq}`,
+      kind: 'message',
+      slot: 'timeline',
+      messages: [...event.payload.messages],
+      createdAt: event.timestamp,
+      source: event.source,
+    });
+  }
+
+  /** 处理 tool.completed 事件：按轮次暂存工具结果分片，等待同轮模型回复到达后原子封箱。 */
+  private onToolCompleted(event: ToolCompletedEvent): void {
+    const bucket = this.pendingToolResults.get(event.step) ?? [];
+    bucket.push(event.payload.record.resultPart);
+    this.pendingToolResults.set(event.step, bucket);
+  }
+
+  /** 处理 model.step.completed 事件：取出同轮工具结果封箱为原子 TurnSnippet，并冲刷步内延迟 Skill。 */
+  private onModelStepCompleted(event: ModelStepCompletedEvent): void {
+    const toolResults = this.pendingToolResults.get(event.step) ?? [];
+    this.pendingToolResults.delete(event.step);
+
+    const turn: TurnSnippet = {
+      id: `turn:${event.step}`,
+      kind: 'turn',
+      slot: 'timeline',
+      step: event.step,
+      assistantMessages: [...event.payload.responseMessages],
+      toolResults,
+      createdAt: event.timestamp,
+      source: event.source,
+    };
+    this.upsertSnippet(turn);
+
+    // 将本步执行期间动态激活的 timeline Skill 紧随 TurnSnippet 之后写入，保持时间线有序且不破坏前缀缓存
+    while (this.pendingAfterTurn.length > 0) {
+      this.upsertSnippet(this.pendingAfterTurn.shift()!);
+    }
+    this.inFlightStep = null;
+  }
+
+  /** 处理 skill.activated 事件：生成 SkillSnippet，步内动态激活先暂存待本步封箱后追加。 */
+  private onSkillActivated(event: SkillActivatedEvent): void {
+    const slot = event.payload.slot ?? 'timeline';
+    const snippet: SkillSnippet = {
+      id: `skill:${event.payload.name}`,
+      kind: 'skill',
+      slot,
+      name: event.payload.name,
+      ...(event.payload.description ? { description: event.payload.description } : {}),
+      content: event.payload.content,
+      createdAt: event.timestamp,
+      source: event.source,
+    };
+
+    if (slot === 'timeline' && this.inFlightStep !== null) {
+      replaceById(this.pendingAfterTurn, snippet);
+      return;
+    }
+    this.upsertSnippet(snippet);
+  }
+
+  /** 处理 skill.deactivated 事件：从已聚合列表与步内暂存列表中同步移除对应 SkillSnippet。 */
+  private onSkillDeactivated(event: SkillDeactivatedEvent): void {
+    const targetId = `skill:${event.payload.name}`;
+    removeById(this.snippets, targetId);
+    removeById(this.pendingAfterTurn, targetId);
+  }
+
+  /** 按 Snippet ID 原地更新或追加，避免同名 Skill 或重放轮次产生重复片段。 */
+  private upsertSnippet(snippet: ContextSnippet): void {
+    replaceById(this.snippets, snippet);
+  }
+}
+
+/** 将二选一的 prompt 或 messages 归一化为独立的 ModelMessage 数组副本，供发射 user.message 事件使用。 */
+export function normalizePromptInput(input: AgentPromptInput): ModelMessage[] {
+  if (input.messages !== undefined) {
+    return [...input.messages];
+  }
+  return [{ role: 'user', content: input.prompt }];
+}
+
+/** 将 Snippet 集合按 instruction / timeline 两个槽位投影渲染为系统指令文本与消息序列。 */
+function renderSnippets(snippets: readonly ContextSnippet[]): {
+  instructions: string;
+  messages: ModelMessage[];
+} {
+  const instructionParts: string[] = [];
+  const messages: ModelMessage[] = [];
+
+  // 按槽位分别投影：instruction 拼成稳定前缀，timeline 按序展开为标准 ModelMessage
+  for (const snippet of snippets) {
+    if (snippet.slot === 'instruction') {
+      if (snippet.kind === 'instruction') {
+        instructionParts.push(snippet.content);
+      } else if (snippet.kind === 'skill') {
+        instructionParts.push(formatSkillBlock(snippet));
+      }
+      continue;
+    }
+
+    switch (snippet.kind) {
+      case 'message':
+        messages.push(...snippet.messages);
+        break;
+      case 'turn':
+        messages.push(...snippet.assistantMessages);
+        if (snippet.toolResults.length > 0) {
+          messages.push({ role: 'tool', content: [...snippet.toolResults] });
+        }
+        break;
+      case 'skill':
+        messages.push({ role: 'user', content: formatSkillBlock(snippet) });
+        break;
+      case 'summary':
+        messages.push({ role: 'user', content: `<summary>\n${snippet.content}\n</summary>` });
+        break;
+    }
+  }
+
+  return {
+    instructions: instructionParts.join('\n\n'),
+    messages,
+  };
+}
+
+/** 将 SkillSnippet 格式化为带清晰 XML 边界标签的技能指令块。 */
+function formatSkillBlock(skill: SkillSnippet): string {
+  const header = skill.description
+    ? `<skill name="${skill.name}" description="${skill.description}">`
+    : `<skill name="${skill.name}">`;
+  return `${header}\n${skill.content}\n</skill>`;
+}
+
+/** 在数组中按 ID 原地覆盖已有 Snippet，不存在时追加到末尾。 */
+function replaceById(list: ContextSnippet[], snippet: ContextSnippet): void {
+  const idx = list.findIndex((item) => item.id === snippet.id);
+  if (idx >= 0) {
+    list[idx] = snippet;
+  } else {
+    list.push(snippet);
+  }
+}
+
+/** 从数组中移除指定 ID 的 Snippet。 */
+function removeById(list: ContextSnippet[], id: string): void {
+  const idx = list.findIndex((item) => item.id === id);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+  }
+}

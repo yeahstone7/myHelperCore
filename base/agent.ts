@@ -2,33 +2,37 @@ import { jsonSchema, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { CompositeStreamConsumer } from '../src/consumer/composite.ts';
 import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
-import { ConversationContext } from '../src/context/conversation.ts';
+import { normalizePromptInput, SnippetContext } from '../src/context/snippet-context.ts';
 import type {
   AgentRunResult,
+  EventEmitter,
   RunAgentOptions,
   StreamConsumer,
   ToolCallInvocation,
   ToolExecutionOutcome,
 } from '../src/contract/index.ts';
+import { InMemoryEventBus } from '../src/event/bus.ts';
 import { localModel, OMLX_MODEL } from '../src/model.ts';
 import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
 
 /**
- * 主函数：装配传统 4 工具对照组的原材料与并行工具消费端，并复用同一个 AiSdkAgentProducer
- * 运行完整多轮会话，输出与 QuickJS 版一致的指标结构用于公平 A/B 对比。
- * 主流程：createBaseContext -> createBaseConsumer -> AiSdkAgentProducer.produce -> flush。
+ * 主函数：装配传统 4 工具对照组的事件源、SnippetContext 与并行工具消费端，
+ * 复用同一个 AiSdkAgentProducer 运行完整多轮会话，用于公平 A/B 对比。
+ * 主流程：EventBus -> context.attach -> emit(user.message) -> AiSdkAgentProducer.produce -> cleanup。
  */
 export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const { cwd, maxSteps = 40, verbose = false, extraTools = [], streamConsumer } = options;
 
-  // 1. 原材料层：组装 4 工具 + 可选领域工具的上下文与 Schema
+  // 1. 事件源层与原材料层：组装 4 工具 + 领域工具 Schema，并由 SnippetContext 主动订阅事件
+  const eventBus = options.eventBus ?? new InMemoryEventBus();
   const context = createBaseContext(options);
+  const detachContext = context.attach(eventBus);
 
-  // 2. 消费层：组装并行 ToolCallConsumer（保持同轮多工具并发能力）与可选外部观察者
-  const consumer = createBaseConsumer(cwd, extraTools, streamConsumer);
+  // 2. 消费层：组装并行 ToolCallConsumer（同轮多工具并发执行后按序发射 tool.completed）
+  const consumer = createBaseConsumer(cwd, extraTools, eventBus, streamConsumer);
 
-  // 3. 生产层：直接复用主线 AiSdkAgentProducer 跑完整 AgentLoop 与统一指标汇总
+  // 3. 生产层：复用主线 AiSdkAgentProducer 跑完整事件化 AgentLoop
   const producer = new AiSdkAgentProducer({
     model: localModel,
     modelName: OMLX_MODEL,
@@ -40,19 +44,25 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   });
 
   try {
-    return await producer.produce(context, consumer);
+    await eventBus.emit({
+      type: 'user.message',
+      source: 'user',
+      timestamp: Date.now(),
+      payload: { messages: normalizePromptInput(options) },
+    });
+    return await producer.produce(context, consumer, eventBus);
   } finally {
     await consumer.flush?.();
     await consumer.close?.();
+    detachContext();
   }
 }
 
-/** 构造 4 工具对照组的原材料上下文（系统提示词、4 工具 + 领域工具 Schema 与初始消息历史）。 */
-function createBaseContext(options: RunAgentOptions): ConversationContext {
-  return new ConversationContext({
+/** 构造 4 工具对照组的原材料上下文（系统提示词与 4 工具 + 领域工具 Schema）。 */
+function createBaseContext(options: RunAgentOptions): SnippetContext {
+  return new SnippetContext({
     instructions: buildBaseSystemPrompt(options),
     tools: createBaseToolSchemas(options.extraTools ?? []),
-    input: options,
   });
 }
 
@@ -116,15 +126,17 @@ function createBaseToolSchemas(extraTools: NonNullable<RunAgentOptions['extraToo
   return tools;
 }
 
-/** 构造对照组的统一消费链路：启用并行工具消费模式以保持多工具同轮并发执行。 */
+/** 构造对照组的统一消费链路：启用并行工具消费模式并通过 EventEmitter 发射工具结果事件。 */
 function createBaseConsumer(
   cwd: string,
   extraTools: NonNullable<RunAgentOptions['extraTools']>,
+  emitter: EventEmitter,
   observer?: StreamConsumer
 ): StreamConsumer {
   const extraMap = new Map(extraTools.map((t) => [t.name, t]));
   const toolConsumer = new ToolCallConsumer({
     execute: (call) => executeBaseToolCall(call, cwd, extraMap),
+    emitter,
     observer,
     mode: 'parallel',
   });

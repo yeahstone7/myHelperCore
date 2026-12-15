@@ -1,8 +1,8 @@
-import type { StreamChunk, StreamConsumer, ToolExecutionRecord } from '../contract/consumer.ts';
+import type { StreamChunk, StreamConsumer } from '../contract/consumer.ts';
 
 /**
  * 组合流式消费者：将生产层吐出的每条 StreamChunk 按注册顺序广播给多个消费者，
- * 并在单步结束时聚合所有执行型消费者产出的工具结果记录。
+ * 并在单步结束与会话结束时依次协调 settleStep、flush 与 close。
  */
 export class CompositeStreamConsumer implements StreamConsumer {
   private readonly consumers: readonly StreamConsumer[];
@@ -19,15 +19,11 @@ export class CompositeStreamConsumer implements StreamConsumer {
     }
   }
 
-  /** 依次收集并合并所有支持工具执行的子消费者在本步产出的结果记录。 */
-  async drainToolResults(): Promise<ToolExecutionRecord[]> {
-    const records: ToolExecutionRecord[] = [];
+  /** 在单步流结束后依次等待各子消费者完成在途工具并收齐领域事件发射。 */
+  async settleStep(step: number): Promise<void> {
     for (const consumer of this.consumers) {
-      if (!consumer.drainToolResults) continue;
-      const batch = await consumer.drainToolResults();
-      records.push(...batch);
+      await consumer.settleStep?.(step);
     }
-    return records;
   }
 
   /** 依次冲刷所有已注册的消费者。 */

@@ -7,40 +7,47 @@
 ```text
 src/
 ├── contract/                 # 【全局契约层】纯抽象接口与架构规范（零运行时代码，全仓最高稳定层）
-│   ├── README.md             # 完整架构文档、三层闭环时序、契约约束与多场景扩展指南
+│   ├── README.md             # 完整架构文档、四层事件闭环时序与契约约束
 │   ├── index.ts              # 契约统一类型出口
-│   ├── context.ts            # 原材料契约：AgentContext、StepMaterial、AgentPromptInput
+│   ├── event.ts              # 事件源契约：AgentEvent、EventSource、EventEmitter、EventBus
+│   ├── context.ts            # 原材料契约：AgentContext、ContextSnippet、SkillSpec、StepMaterial
 │   ├── producer.ts           # 生产层契约：AgentProducer
 │   ├── consumer.ts           # 消费层契约：StreamConsumer、StreamChunk、ToolExecutionRecord 等
 │   ├── agent.ts              # 统一运行配置与标准结果契约：RunAgentOptions、AgentRunResult 等
 │   └── tools.ts              # 外部领域工具与宿主原语契约：DomainToolSpec 等
-├── context/                  # 【原材料层】提示词、工具 Schema 与对话历史（零副作用）
-│   ├── type/context.ts       # 具体实现的局部构造配置
-│   ├── conversation.ts       # 通用对话上下文（prepare / commit）
-│   └── code-mode.ts          # Code-Mode 系统提示词与 run_js Schema
-├── producer/                 # 【生产层】内置 AgentLoop、单步流式推理与指标汇总
+├── event/                    # 【事件源层】强类型领域事件总线与 Zod Schema 校验
+│   ├── type/event.ts         # EventBus 构造配置
+│   ├── schema.ts             # 全量领域事件 Zod Schema 与 validateAgentEvent
+│   └── bus.ts                # InMemoryEventBus（await emit 同步屏障 + 事件历史）
+├── context/                  # 【原材料层】主动订阅事件源，聚合 Snippet[] 并投影渲染
+│   ├── type/context.ts       # SnippetContext 构造配置
+│   ├── snippet-context.ts    # SnippetContext（Message/Turn/Skill/Instruction Snippet 聚合）
+│   └── code-mode.ts          # Code-Mode 系统提示词、按需 Skill 目录与 run_js Schema
+├── producer/                 # 【生产层】内置 AgentLoop、单步流式推理与事件发射
 │   ├── type/producer.ts      # 具体实现的配置与内部运行态类型
 │   └── agent-loop.ts         # AiSdkAgentProducer（仅向内依赖 src/contract/）
-├── consumer/                 # 【消费层】一切由模型输出驱动的展示与执行副作用
+├── consumer/                 # 【消费层】一切由模型输出驱动的展示、执行与事件发射副作用
 │   ├── type/consumer.ts      # 具体消费者的局部构造配置
-│   ├── composite.ts          # 组合广播与结果聚合消费者
+│   ├── composite.ts          # 组合广播与 settleStep/flush/close 协调消费者
 │   ├── console.ts            # 终端 stdout/stderr 全事件打印消费者
-│   ├── tool-call.ts          # 通用工具调用消费者
+│   ├── tool-call.ts          # 通用工具调用消费者（执行后发射 tool.completed）
 │   ├── run-js.ts             # RunJsConsumer（沙箱执行消费与生命周期管理）
+│   ├── skill-tools.ts        # 按需技能工具（skill__activate / skill__deactivate）
 │   └── sandbox/              # QuickJS WASM Worker 隔离沙箱
 │       ├── type/
 │       │   ├── protocol.ts   # 主线程 <-> Worker 通信协议类型
 │       │   └── runtime.ts    # QuickJS 沙箱运行期内部类型
 │       ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
 │       └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
-├── agent.ts                  # 极薄装配入口 runAgent（组装三层运行）
+├── agent.ts                  # 极薄装配入口 runAgent（组装四层运行）
 ├── index.ts                  # CLI 入口
 ├── model.ts                  # OpenAI-compatible / oMLX 模型接入（读取 .env）
 ├── metrics.ts                # 跨文件共享的运行指标辅助函数
 └── tools.ts                  # 宿主基础工具实现（read / write / edit / bash）
 tests/
+├── event.test.ts             # 事件 Schema 校验、EventBus 屏障与 Snippet/Skill 聚合单测
 ├── sandbox.test.ts           # 沙箱隔离、并发、超时、取消、内存/输出限制单测
-└── agent.test.ts             # 三层契约解耦、AgentLoop 与流式消费单测
+└── agent.test.ts             # 四层契约解耦、AgentLoop、流式消费与 Skill 端到端单测
 ```
 
 ## 快速开始

@@ -6,8 +6,9 @@ import { test } from 'node:test';
 import { runAgent } from '../src/agent.ts';
 import { ConsoleStreamConsumer } from '../src/consumer/console.ts';
 import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
+import { normalizePromptInput, SnippetContext } from '../src/context/snippet-context.ts';
 import type { StreamChunk } from '../src/contract/consumer.ts';
-import { ConversationContext } from '../src/context/conversation.ts';
+import { InMemoryEventBus } from '../src/event/bus.ts';
 import { requestedCalls } from '../src/metrics.ts';
 import { localModel } from '../src/model.ts';
 import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
@@ -339,8 +340,8 @@ test('AgentLoop does not mutate caller messages and stops cleanly at maxSteps', 
   assert.equal(inputMessages.length, 1);
 });
 
-test('context, producer, and consumer layers compose cleanly through contracts without sandbox', async (t) => {
-  // 直接组合三层实现（不经过 runAgent/QuickJS），验证原材料 prepare/commit、生产循环与消费端契约完全独立
+test('event, context, producer, and consumer layers compose cleanly through contracts without sandbox', async (t) => {
+  // 直接组合四层实现（不经过 runAgent/QuickJS），验证事件源、SnippetContext、生产循环与消费端完全解耦
   let round = 0;
   t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     const first = round++ === 0;
@@ -380,7 +381,8 @@ test('context, producer, and consumer layers compose cleanly through contracts w
   const { tool } = await import('ai');
   const { z } = await import('zod');
 
-  const context = new ConversationContext({
+  const bus = new InMemoryEventBus();
+  const context = new SnippetContext({
     instructions: 'You are a test assistant.',
     tools: {
       ping: tool({
@@ -388,7 +390,14 @@ test('context, producer, and consumer layers compose cleanly through contracts w
         inputSchema: z.object({ msg: z.string() }),
       }),
     },
-    input: { prompt: 'say hello' },
+  });
+  const detach = context.attach(bus);
+
+  await bus.emit({
+    type: 'user.message',
+    source: 'user',
+    timestamp: Date.now(),
+    payload: { messages: normalizePromptInput({ prompt: 'say hello' }) },
   });
 
   const consumer = new ToolCallConsumer({
@@ -396,6 +405,7 @@ test('context, producer, and consumer layers compose cleanly through contracts w
       const { msg } = input as { msg: string };
       return { output: `pong:${msg}`, innerCalls: { ping: 1 } };
     },
+    emitter: bus,
   });
 
   const producer = new AiSdkAgentProducer({
@@ -406,13 +416,119 @@ test('context, producer, and consumer layers compose cleanly through contracts w
     initialInnerHelperCalls: { ping: 0 },
   });
 
-  const result = await producer.produce(context, consumer);
+  const result = await producer.produce(context, consumer, bus);
+  detach();
+
   assert.equal(result.finalText, 'all good');
   assert.equal(result.stepCount, 2);
   assert.equal(result.totalToolCalls, 1);
   assert.equal(result.innerHelperCalls.ping, 1);
   assert.deepEqual(
+    context.getSnippets().map((s) => s.id),
+    ['instruction:base', 'message:1', 'turn:0', 'turn:1']
+  );
+  assert.deepEqual(
     context.getMessages().map((m) => m.role),
     ['user', 'assistant', 'tool', 'assistant']
+  );
+  assert.deepEqual(
+    bus.getHistory().map((e) => e.type),
+    ['user.message', 'tool.completed', 'model.step.completed', 'model.step.completed', 'session.ended']
+  );
+});
+
+test('runAgent supports alwaysActive and on-demand SkillSnippets driven by events', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-skill-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const activateCode = 'return await tools.call("skill__activate", { name: "security-audit" })';
+  let round = 0;
+  let round0SystemText = '';
+
+  // 验证预装 Skill 进首轮 system 前缀，按需 Skill 激活后仅以 timeline 消息追加且不破坏首轮 system 前缀
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    const step = round++;
+    const sysText = String(request.prompt[0]?.content ?? '');
+
+    if (step === 0) {
+      round0SystemText = sysText;
+      assert.match(sysText, /<skill name="coding-style"/);
+      assert.match(sysText, /security-audit: Inspect security risks/);
+      assert.doesNotMatch(sysText, /SECRET_AUDIT_CHECKLIST/);
+    } else {
+      assert.equal(sysText, round0SystemText);
+      assert.match(JSON.stringify(request.prompt.at(-1)), /SECRET_AUDIT_CHECKLIST/);
+    }
+
+    const parts: StreamPart[] =
+      step === 0
+        ? [
+            { type: 'stream-start', warnings: [] },
+            {
+              type: 'tool-call',
+              toolName: 'run_js',
+              toolCallId: 's1',
+              input: JSON.stringify({ code: activateCode }),
+            },
+            {
+              type: 'finish',
+              finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+              usage: {
+                inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 2, text: 0, reasoning: 2 },
+              },
+            },
+          ]
+        : [
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start', id: 't1' },
+            { type: 'text-delta', id: 't1', delta: 'audited' },
+            { type: 'text-end', id: 't1' },
+            {
+              type: 'finish',
+              finishReason: { unified: 'stop', raw: 'stop' },
+              usage: {
+                inputTokens: { total: 8, noCache: 3, cacheRead: 5, cacheWrite: 0 },
+                outputTokens: { total: 2, text: 2, reasoning: 0 },
+              },
+            },
+          ];
+    return makeModelStream(parts);
+  });
+
+  const bus = new InMemoryEventBus();
+  const result = await runAgent({
+    cwd,
+    prompt: 'Audit this repo.',
+    maxSteps: 2,
+    eventBus: bus,
+    skills: [
+      {
+        name: 'coding-style',
+        description: 'Style rule',
+        content: 'Always comment functions.',
+        alwaysActive: true,
+      },
+      {
+        name: 'security-audit',
+        description: 'Inspect security risks',
+        content: 'SECRET_AUDIT_CHECKLIST: check auth and inputs.',
+      },
+    ],
+  });
+
+  assert.equal(result.finalText, 'audited');
+  assert.equal(result.innerHelperCalls.call_tool, 1);
+  assert.deepEqual(
+    bus.getHistory().map((e) => e.type),
+    [
+      'skill.activated',
+      'user.message',
+      'skill.activated',
+      'tool.completed',
+      'model.step.completed',
+      'model.step.completed',
+      'session.ended',
+    ]
   );
 });

@@ -6,13 +6,12 @@ import type {
   StreamConsumer,
   ToolCallInvocation,
   ToolExecutionOutcome,
-  ToolExecutionRecord,
 } from '../contract/consumer.ts';
 import type { RunJsConsumerOptions } from './type/consumer.ts';
 
 /**
  * `run_js` 代码执行消费者：持有 QuickJS WASM 沙箱运行器生命周期，
- * 专门消费模型产出的 `run_js` 工具调用并在隔离沙箱中执行脚本，结束时通过 close() 回收 Worker。
+ * 专门消费模型产出的 `run_js` 工具调用并在隔离沙箱中执行脚本，结果经事件源发射，结束时通过 close() 回收 Worker。
  */
 export class RunJsConsumer implements StreamConsumer {
   private readonly runner: QuickJsRunner;
@@ -23,6 +22,7 @@ export class RunJsConsumer implements StreamConsumer {
     this.runner = new QuickJsRunner(options.cwd, options.extraTools);
     this.delegate = new ToolCallConsumer({
       execute: (call) => this.executeRunJs(call),
+      emitter: options.emitter,
       observer: options.observer,
       mode: 'sequential',
     });
@@ -33,9 +33,9 @@ export class RunJsConsumer implements StreamConsumer {
     return this.delegate.consume(chunk);
   }
 
-  /** 取出本步在沙箱内执行落定的全部工具记录。 */
-  drainToolResults(): Promise<ToolExecutionRecord[]> {
-    return this.delegate.drainToolResults();
+  /** 等待本步沙箱脚本执行落定并确保对应领域事件已发射完毕。 */
+  settleStep(step: number): Promise<void> {
+    return this.delegate.settleStep(step);
   }
 
   /** 关闭底层 QuickJS Worker 线程并等待队列清理完成。 */

@@ -1,14 +1,13 @@
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import type { RunAgentOptions } from '../contract/agent.ts';
-import { ConversationContext } from './conversation.ts';
+import { SnippetContext } from './snippet-context.ts';
 
-/** 构造 Code-Mode（单工具 `run_js`）模式所需的原材料上下文：系统提示词、工具 Schema 与初始消息历史。 */
-export function createCodeModeContext(options: RunAgentOptions): ConversationContext {
-  return new ConversationContext({
+/** 构造 Code-Mode（单工具 `run_js`）模式所需的事件驱动 SnippetContext。 */
+export function createCodeModeContext(options: RunAgentOptions): SnippetContext {
+  return new SnippetContext({
     instructions: buildCodeModeSystemPrompt(options),
     tools: createRunJsToolSchema(),
-    input: options,
   });
 }
 
@@ -23,9 +22,12 @@ function createRunJsToolSchema(): ToolSet {
   };
 }
 
-/** 拼装 Code-Mode 系统提示词：声明唯一工具 run_js、沙箱内全局接口、调度与质量规则及可选领域工具说明。 */
+/** 拼装 Code-Mode 系统提示词：声明唯一工具 run_js、沙箱内全局接口、调度与质量规则、领域工具与按需 Skill 目录。 */
 function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
-  const { cwd, extraTools = [], deferDomainSchemas, extraInstructions } = options;
+  const { cwd, extraTools = [], skills = [], deferDomainSchemas, extraInstructions } = options;
+  const onDemandSkills = skills.filter((s) => !s.alwaysActive);
+  const hasDomainTools = extraTools.length > 0 || onDemandSkills.length > 0;
+
   const sections = [
     'You are a coding assistant running inside myHelper.',
     'CRITICAL: Your ONLY registered tool is `run_js`. NEVER call `tools.read`, `tools.write`, `tools.edit`, `tools.bash`, `read`, `write`, `edit`, or `bash` directly as tool names.',
@@ -53,7 +55,7 @@ function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
   ];
 
   // 注入可选领域工具说明：延迟模式仅列命名空间摘要，否则内联完整 Schema
-  if (extraTools.length) {
+  if (hasDomainTools) {
     sections.push(
       '',
       'Domain tools are also called ONLY inside `run_js` via:',
@@ -62,13 +64,26 @@ function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
     );
     if (deferDomainSchemas) {
       const namespaces = new Set(extraTools.map((t) => t.namespace ?? 'default'));
+      if (onDemandSkills.length > 0) namespaces.add('skill');
+      const totalCount = extraTools.length + (onDemandSkills.length > 0 ? 2 : 0);
       sections.push(
-        `${extraTools.length} domain tools in namespaces: ${[...namespaces].join(', ')}. Discover with \`await tools.list()\`.`
+        `${totalCount} domain tools in namespaces: ${[...namespaces].join(', ')}. Discover with \`await tools.list()\`.`
       );
     } else {
       for (const t of extraTools) {
         sections.push(`- ${t.name}: ${t.description} Input: ${JSON.stringify(t.inputSchema)}`);
       }
+    }
+  }
+
+  // 注入按需 Skill 目录（仅列名称与简介，正文在激活后作为 SkillSnippet 注入上下文）
+  if (onDemandSkills.length > 0) {
+    sections.push(
+      '',
+      'Available on-demand skills (activate via `await tools.call("skill__activate", { name })`, unload via `await tools.call("skill__deactivate", { name })`):'
+    );
+    for (const skill of onDemandSkills) {
+      sections.push(`- ${skill.name}: ${skill.description}`);
     }
   }
 

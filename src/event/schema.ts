@@ -1,0 +1,120 @@
+import { z } from 'zod';
+import type { AgentEvent } from '../contract/event.ts';
+
+/** 事件发射来源标签校验 Schema。 */
+export const eventSourceTagSchema = z.enum(['user', 'producer', 'consumer', 'context', 'system']);
+
+/** Snippet 渲染槽位校验 Schema。 */
+export const snippetSlotSchema = z.enum(['instruction', 'timeline']);
+
+const baseEnvelopeFields = {
+  source: eventSourceTagSchema,
+  timestamp: z.number().finite(),
+  step: z.number().int().nonnegative().optional(),
+};
+
+const modelMessageSchema = z
+  .object({
+    role: z.enum(['system', 'user', 'assistant', 'tool']),
+    content: z.unknown(),
+  })
+  .passthrough();
+
+const toolResultPartSchema = z
+  .object({
+    type: z.literal('tool-result'),
+    toolCallId: z.string().min(1),
+    toolName: z.string().min(1),
+    output: z.unknown(),
+  })
+  .passthrough();
+
+const toolExecutionRecordSchema = z.object({
+  resultPart: toolResultPartSchema,
+  toolName: z.string().min(1),
+  durationMs: z.number().nonnegative(),
+  ok: z.boolean(),
+  error: z.string().optional(),
+  innerCalls: z.record(z.string(), z.number()).optional(),
+});
+
+/** `user.message` 领域事件校验 Schema。 */
+export const userMessageEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('user.message'),
+  payload: z.object({
+    messages: z.array(modelMessageSchema).min(1),
+  }),
+});
+
+/** `model.step.completed` 领域事件校验 Schema。 */
+export const modelStepCompletedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('model.step.completed'),
+  step: z.number().int().nonnegative(),
+  payload: z.object({
+    responseMessages: z.array(modelMessageSchema),
+    finishReason: z.string().min(1),
+    text: z.string(),
+    usage: z.object({}).passthrough(),
+    toolCallNames: z.array(z.string()),
+  }),
+});
+
+/** `tool.completed` 领域事件校验 Schema。 */
+export const toolCompletedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('tool.completed'),
+  step: z.number().int().nonnegative(),
+  payload: z.object({
+    record: toolExecutionRecordSchema,
+  }),
+});
+
+/** `skill.activated` 领域事件校验 Schema。 */
+export const skillActivatedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('skill.activated'),
+  payload: z.object({
+    name: z.string().min(1),
+    description: z.string().optional(),
+    content: z.string().min(1),
+    slot: snippetSlotSchema.optional(),
+  }),
+});
+
+/** `skill.deactivated` 领域事件校验 Schema。 */
+export const skillDeactivatedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('skill.deactivated'),
+  payload: z.object({
+    name: z.string().min(1),
+  }),
+});
+
+/** `session.ended` 领域事件校验 Schema。 */
+export const sessionEndedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('session.ended'),
+  payload: z.object({
+    finishReason: z.string().min(1),
+    totalTokens: z.number().nonnegative(),
+    stepCount: z.number().int().nonnegative(),
+  }),
+});
+
+/** 全量领域事件联合 Schema（按 type 字段判别分支）。 */
+export const agentEventSchema = z.discriminatedUnion('type', [
+  userMessageEventSchema,
+  modelStepCompletedEventSchema,
+  toolCompletedEventSchema,
+  skillActivatedEventSchema,
+  skillDeactivatedEventSchema,
+  sessionEndedEventSchema,
+]);
+
+/** 校验待发射事件是否符合领域事件 Schema，非法事件立即抛错阻断传播。 */
+export function validateAgentEvent(event: unknown): AgentEvent {
+  agentEventSchema.parse(event);
+  return event as AgentEvent;
+}
