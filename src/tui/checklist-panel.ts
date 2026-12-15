@@ -18,6 +18,7 @@ export class ChecklistPanel {
   private readonly spinnerIntervalMs: number;
   private cardText: Text | null = null;
   private items: ChecklistItem[] = [];
+  private closed = false;
   private counts: ChecklistCounts = {
     total: 0,
     pending: 0,
@@ -37,9 +38,10 @@ export class ChecklistPanel {
   }
 
   /** 使用最新清单与统计原地刷新卡片；传入空数组时自动收起隐藏并停止动画。 */
-  update(items: readonly ChecklistItem[], counts: ChecklistCounts): void {
+  update(items: readonly ChecklistItem[], counts: ChecklistCounts, closed = false): void {
     this.items = items.map((item) => ({ ...item }));
     this.counts = { ...counts };
+    this.closed = closed;
 
     if (this.items.length === 0) {
       this.clear();
@@ -62,6 +64,7 @@ export class ChecklistPanel {
   clear(): void {
     this.stopTimer();
     this.items = [];
+    this.closed = false;
     this.counts = { total: 0, pending: 0, inProgress: 0, done: 0, skipped: 0, failed: 0 };
     this.cardText = null;
     this.slot.clear();
@@ -73,9 +76,9 @@ export class ChecklistPanel {
     this.stopTimer();
   }
 
-  /** 按是否存在 `in_progress` 条目自动启停盲文旋转动画定时器。 */
+  /** 按是否存在 `in_progress` 条目自动启停盲文旋转动画定时器（本轮已闭环时立即停表）。 */
   private syncAnimationTimer(): void {
-    const hasActive = this.counts.inProgress > 0;
+    const hasActive = !this.closed && this.counts.inProgress > 0;
     if (!hasActive || this.spinnerIntervalMs <= 0) {
       this.stopTimer();
       return;
@@ -100,7 +103,7 @@ export class ChecklistPanel {
   private renderNow(): void {
     if (!this.cardText) return;
     const spinner = SPINNER_FRAMES[this.frameIndex]!;
-    this.cardText.setText(formatChecklistCard(this.items, this.counts, spinner));
+    this.cardText.setText(formatChecklistCard(this.items, this.counts, spinner, this.closed));
     this.tui.requestRender();
   }
 }
@@ -109,12 +112,19 @@ export class ChecklistPanel {
 export function formatChecklistCard(
   items: readonly ChecklistItem[],
   counts: ChecklistCounts,
-  spinnerFrame: string
+  spinnerFrame: string,
+  closed = false
 ): string {
-  const allFinished = counts.total > 0 && counts.pending === 0 && counts.inProgress === 0;
-  const header = allFinished
-    ? `${styles.green('✓')} ${styles.dim('Checklist')} ${styles.gray(`· ${counts.done}/${counts.total} done`)}`
-    : `${styles.dim('Checklist')} ${styles.gray(`· ${counts.done}/${counts.total}`)}`;
+  const allDone = counts.total > 0 && counts.done === counts.total;
+  const allResolved = counts.total > 0 && counts.pending === 0 && counts.inProgress === 0;
+  let header: string;
+  if (allDone) {
+    header = `${styles.green('✓')} ${styles.dim('Checklist')} ${styles.gray(`· ${counts.done}/${counts.total} done`)}`;
+  } else if (closed || allResolved) {
+    header = `${styles.dim('Checklist')} ${styles.gray(`· ${counts.done}/${counts.total} · closed`)}`;
+  } else {
+    header = `${styles.dim('Checklist')} ${styles.gray(`· ${counts.done}/${counts.total}`)}`;
+  }
 
   const rows = items.map((item) => formatChecklistRow(item, spinnerFrame));
   return [header, ...rows].join('\n');

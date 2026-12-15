@@ -1,7 +1,13 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import type { DomainToolSpec, EventBus, EventEmitter } from '../../core/contract/index.ts';
+import type {
+  DomainToolSpec,
+  EventBus,
+  EventEmitter,
+  RunCompletedEvent,
+  Unsubscribe,
+} from '../../core/contract/index.ts';
 import type {
   ChecklistCounts,
   ChecklistFeatureHandle,
@@ -21,7 +27,7 @@ export type {
 
 /** 静态使用说明在 instruction 槽位的 Snippet ID。 */
 export const CHECKLIST_GUIDE_SNIPPET_ID = 'checklist:guide';
-/** 动态当前清单在 timeline 槽位的 Snippet ID（同 ID 原地覆盖，抗压缩且零破 KV Cache）。 */
+/** 动态当前清单在 timeline 槽位的 Snippet ID（同 ID 原地覆盖，轮内抗压缩且零破 KV Cache）。 */
 export const CHECKLIST_CURRENT_SNIPPET_ID = 'checklist:current';
 /** 暴露给模型在 `run_js` 中调用的领域工具名。 */
 export const CHECKLIST_TOOL_NAME = 'checklist__update';
@@ -29,21 +35,35 @@ export const CHECKLIST_TOOL_NAME = 'checklist__update';
 const DEFAULT_MAX_ITEMS = 12;
 
 /**
- * 创建完全独立于 Core 的 Checklist 可插拔特性：
+ * 创建完全独立于 Core 的 Checklist 可插拔特性（生命周期严格限定在单轮大循环内闭环）：
  * - 启动 `attach()` 时将静态使用指引写入 `instruction` 槽位（第 0 轮冻结，零破 KV Cache）；
  * - 注册单一领域工具 `checklist__update({ items })` 全量覆写清单，并发射 `snippet.upserted`（`timeline` 槽位），
- *   由 `FrozenPrefixContext` 自动以队尾 `<context_update>` 复述且在上下文压缩后完整保留；
- * - 可选通过 `onChange` 实时驱动 TUI 勾选卡片，可选通过 `persistPath` 同步落盘 Markdown 快照。
+ *   由 `FrozenPrefixContext` 自动以队尾 `<context_update>` 复述且在轮内上下文压缩时完整保留；
+ * - 监听 `run.completed` 自动闭环单轮清单（收口遗留未完成项、停止动画并从上下文卸载旧清单块），
+ *   在下一轮 `user.message` 到来时自动清空上一轮收口卡片，避免跨轮残留。
  */
 export function createChecklistFeature(
   options: ChecklistFeatureOptions = {}
 ): ChecklistFeatureHandle {
   const maxItems = options.maxItems ?? DEFAULT_MAX_ITEMS;
   let currentItems: ChecklistItem[] = [];
+  let closedForTurn = false;
+
+  /** 同步持久化可选快照并向外部 UI 推送最新结构化状态。 */
+  const publishState = async (items: ChecklistItem[], closed: boolean): Promise<ChecklistCounts> => {
+    currentItems = items;
+    closedForTurn = closed;
+    const counts = countChecklistStatuses(items);
+    if (options.persistPath) {
+      await persistChecklistSnapshot(options.persistPath, items);
+    }
+    options.onChange?.({ items: items.map((item) => ({ ...item })), counts, closed });
+    return counts;
+  };
 
   return {
     name: 'checklist',
-    async attach(bus: EventBus): Promise<void> {
+    async attach(bus: EventBus): Promise<Unsubscribe> {
       await bus.emit({
         type: 'snippet.upserted',
         source: 'feature',
@@ -55,15 +75,36 @@ export function createChecklistFeature(
           content: buildChecklistGuide(maxItems),
         },
       });
+
+      // 单轮大循环结束时强制闭环：收口遗留进行中/待办项，并卸载上下文中的旧清单块防止污染下轮
+      const unsubRunCompleted = bus.on('run.completed', async (event: RunCompletedEvent) => {
+        if (currentItems.length === 0) return;
+
+        const finalized = finalizeChecklistOnRunEnd(currentItems, event.payload.finishReason);
+        await bus.emit({
+          type: 'snippet.removed',
+          source: 'feature',
+          timestamp: Date.now(),
+          payload: { id: CHECKLIST_CURRENT_SNIPPET_ID },
+        });
+        await publishState(finalized, true);
+      });
+
+      // 下一轮新用户输入到来时清空上一轮已收口的卡片展示，保证每轮大循环干净起步
+      const unsubUserMessage = bus.on('user.message', async () => {
+        if (!closedForTurn || currentItems.length === 0) return;
+        await publishState([], false);
+      });
+
+      return () => {
+        unsubUserMessage();
+        unsubRunCompleted();
+      };
     },
     getTools(emitter: EventEmitter): DomainToolSpec[] {
       return [
-        buildUpdateTool(emitter, maxItems, async (nextItems, counts) => {
-          currentItems = nextItems;
-          if (options.persistPath) {
-            await persistChecklistSnapshot(options.persistPath, nextItems);
-          }
-          options.onChange?.({ items: nextItems.map((item) => ({ ...item })), counts });
+        buildUpdateTool(emitter, maxItems, async (nextItems) => {
+          return publishState(nextItems, false);
         }),
       ];
     },
@@ -99,11 +140,28 @@ export function countChecklistStatuses(items: readonly ChecklistItem[]): Checkli
   return counts;
 }
 
+/** 在单轮大循环结束时自动收口仍处于进行中或待办状态的条目，避免结束后继续空转。 */
+function finalizeChecklistOnRunEnd(
+  items: readonly ChecklistItem[],
+  finishReason: string
+): ChecklistItem[] {
+  const abnormal = finishReason !== 'stop';
+  return items.map((item) => {
+    if (item.status === 'in_progress') {
+      return { ...item, status: abnormal ? 'failed' : 'skipped' };
+    }
+    if (item.status === 'pending') {
+      return { ...item, status: 'skipped' };
+    }
+    return { ...item };
+  });
+}
+
 /** 构造 `checklist__update` 领域工具声明与执行器，校验全量列表并发射对应 Snippet 事件。 */
 function buildUpdateTool(
   emitter: EventEmitter,
   maxItems: number,
-  onUpdated: (items: ChecklistItem[], counts: ChecklistCounts) => Promise<void>
+  onUpdated: (items: ChecklistItem[]) => Promise<ChecklistCounts>
 ): DomainToolSpec {
   const argsSchema = z.object({
     items: z
@@ -120,7 +178,7 @@ function buildUpdateTool(
     name: CHECKLIST_TOOL_NAME,
     namespace: 'checklist',
     description:
-      'Replace the live task checklist shown to the user and kept in context. Send the full ordered list whenever starting or transitioning steps on multi-step (3+) tasks.',
+      'Replace the live task checklist for the current turn. Send the full ordered list on multi-step (3+) tasks and resolve every item before your final reply.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -145,7 +203,7 @@ function buildUpdateTool(
     },
     execute: async (rawArgs) => {
       const { items } = argsSchema.parse(rawArgs);
-      const counts = countChecklistStatuses(items);
+      const previewCounts = countChecklistStatuses(items);
 
       // 空数组卸载当前清单块，非空则原地覆盖 timeline 槽位的唯一清单 Snippet
       if (items.length === 0) {
@@ -164,13 +222,13 @@ function buildUpdateTool(
             id: CHECKLIST_CURRENT_SNIPPET_ID,
             slot: 'timeline',
             tag: 'checklist',
-            attrs: { progress: `${counts.done}/${counts.total}` },
+            attrs: { progress: `${previewCounts.done}/${previewCounts.total}` },
             content: formatChecklistMarkdown(items),
           },
         });
       }
 
-      await onUpdated(items, counts);
+      const counts = await onUpdated(items);
       return { ok: true, ...counts };
     },
   };
@@ -182,7 +240,8 @@ function buildChecklistGuide(maxItems: number): string {
     `For multi-step tasks (3+ distinct steps), maintain a live checklist via \`await tools.call('${CHECKLIST_TOOL_NAME}', { items })\` inside \`run_js\`.`,
     '- Skip the checklist for simple 1-2 step requests or pure Q&A.',
     `- Always send the full ordered list (up to ${maxItems} concise imperative titles). Mark active step(s) \`in_progress\`, completed ones \`done\`, remaining \`pending\` (or \`skipped\`/\`failed\`).`,
-    '- Batch checklist updates inside the same `run_js` call as your work to avoid extra turns; mark every finished step `done` before your final reply.',
+    '- A checklist is strictly scoped to the current turn (single outer-loop run). Complete all remaining steps and call `checklist__update` so every item is resolved (`done`, `skipped`, or `failed`) BEFORE sending your final reply — never end a turn with items left `in_progress` or `pending`.',
+    '- Batch checklist updates inside the same `run_js` call as your work to avoid extra turns.',
   ].join('\n');
 }
 

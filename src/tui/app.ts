@@ -78,7 +78,7 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     checklistPanel.clear();
     const logger = createJsonlLoggerFeature({ cwd });
     const checklist = createChecklistFeature({
-      onChange: ({ items, counts }) => checklistPanel.update(items, counts),
+      onChange: ({ items, counts, closed }) => checklistPanel.update(items, counts, closed),
     });
     logFilePath = logger.filePath;
     const features: AgentFeature[] = [logger, checklist];

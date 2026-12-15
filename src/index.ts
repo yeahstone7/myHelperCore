@@ -163,11 +163,11 @@ function printRunOutputAndStats(run: AgentRunResult, consumer: ConsoleStreamCons
 
 /** 在 CLI 模式下将任务清单进度变更简洁输出至 stderr（不污染 stdout 主输出）。 */
 function printCliChecklistUpdate(event: ChecklistChangeEvent): void {
-  const { items, counts } = event;
+  const { items, counts, closed } = event;
   if (items.length === 0) return;
   const active = items.find((item) => item.status === 'in_progress');
-  const activeNote = active ? ` · active: ${active.title}` : '';
-  console.error(`[myHelper checklist] ${counts.done}/${counts.total} done${activeNote}`);
+  const suffix = closed ? ' · closed' : active ? ` · active: ${active.title}` : '';
+  console.error(`[myHelper checklist] ${counts.done}/${counts.total} done${suffix}`);
 }
 
 await main();

@@ -24,6 +24,8 @@ export interface ChecklistCounts {
 export interface ChecklistChangeEvent {
   items: readonly ChecklistItem[];
   counts: ChecklistCounts;
+  /** 本轮大循环是否已结束闭环（为 true 时 UI 应展示收口态并停止进行中动画）。 */
+  closed: boolean;
 }
 
 /** createChecklistFeature 的可选配置。 */

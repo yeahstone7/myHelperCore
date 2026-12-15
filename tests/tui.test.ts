@@ -121,12 +121,19 @@ test('ChecklistPanel renders Antigravity-style live checklist states and collaps
   assert.match(activeText, /✗\s+Lint check/);
   assert.ok(renderCalls >= 1);
 
-  // 全部完成时切换完成态标题，清空后完全隐藏
+  // 部分完成但大循环已收口时展示 closed 标题，全部完成时展示 done 标题，清空后完全隐藏
+  const partialClosed: ChecklistItem[] = [
+    { title: 'Update core contracts', status: 'done' },
+    { title: 'Unfinished item', status: 'skipped' },
+  ];
+  panel.update(partialClosed, countChecklistStatuses(partialClosed), true);
+  assert.match(stripTerminalSequences(slot.render(80).join('\n')), /Checklist · 1\/2 · closed/);
+
   const allDone: ChecklistItem[] = [
     { title: 'Update core contracts', status: 'done' },
     { title: 'Build ChecklistPanel', status: 'done' },
   ];
-  panel.update(allDone, countChecklistStatuses(allDone));
+  panel.update(allDone, countChecklistStatuses(allDone), true);
   const doneText = stripTerminalSequences(slot.render(80).join('\n'));
   assert.match(doneText, /✓ Checklist · 2\/2 done/);
 

@@ -29,20 +29,20 @@ function makeModelStream(parts: StreamPart[]): DoStreamResult {
   };
 }
 
-/** 构造单次摘要生成返回值，用于验证上下文压缩后活跃清单块完整存活。 */
+/** 构造单次摘要生成返回值，用于验证轮内自动上下文压缩后活跃清单块完整存活。 */
 function makeCompactResult(text: string): DoGenerateResult {
   return {
     content: [{ type: 'text', text }],
     finishReason: { unified: 'stop', raw: 'stop' },
     usage: {
-      inputTokens: { total: 100, noCache: 20, cacheRead: 80, cacheWrite: 0 },
+      inputTokens: { total: 900, noCache: 50, cacheRead: 850, cacheWrite: 0 },
       outputTokens: { total: 20, text: 20, reasoning: 0 },
     },
     warnings: [],
   };
 }
 
-test('ChecklistFeature works with zero Core changes: freezes guide, appends tail updates, persists snapshot, and survives compaction', async (t) => {
+test('ChecklistFeature freezes guide, appends tail updates, survives mid-run compaction, and closes cleanly on run end + next turn', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'myhelper-checklist-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
 
@@ -71,10 +71,24 @@ test('ChecklistFeature works with zero Core changes: freezes guide, appends tail
       ],
     });
   `;
+  const step2Code = `
+    return await tools.call('checklist__update', {
+      items: [
+        { title: 'Inspect contracts', status: 'done' },
+        { title: 'Implement feature', status: 'done' },
+        { title: 'Run tests', status: 'done' },
+      ],
+    });
+  `;
 
   let streamCall = 0;
   let round0System = '';
 
+  // Step 0：创建清单并触发轮内自动压缩（inputTokens=850 >= 1000-200=800）
+  // Step 1：验证轮内压缩后 <summary> 与活跃 <checklist> 同在，随后更新清单
+  // Step 2：验证 FrozenPrefixContext 在队尾追加 <context_update>，随后全部标 done
+  // Step 3：结束大循环 #1
+  // Step 4（大循环 #2）：验证上一轮已闭环的清单已从 UI 与上下文清理，绝不跨轮污染
   t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     const idx = streamCall++;
     const sysText = String(request.prompt[0]?.content ?? '');
@@ -90,16 +104,14 @@ test('ChecklistFeature works with zero Core changes: freezes guide, appends tail
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
           usage: {
-            inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+            inputTokens: { total: 850, noCache: 850, cacheRead: 0, cacheWrite: 0 },
             outputTokens: { total: 5, text: 0, reasoning: 5 },
           },
         },
       ]);
     }
 
-    // 后续每轮系统提示词必须字节级一致（保 KV Cache）
     assert.equal(sysText, round0System);
-
     const promptText = request.prompt
       .slice(1)
       .map((msg) =>
@@ -110,6 +122,7 @@ test('ChecklistFeature works with zero Core changes: freezes guide, appends tail
       .join('\n');
 
     if (idx === 1) {
+      assert.match(promptText, /MID_RUN_COMPACT_SUMMARY/);
       assert.match(promptText, /<checklist progress="0\/3">/);
       assert.match(promptText, /- \[~\] Inspect contracts/);
       return makeModelStream([
@@ -119,63 +132,169 @@ test('ChecklistFeature works with zero Core changes: freezes guide, appends tail
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
           usage: {
-            inputTokens: { total: 70, noCache: 20, cacheRead: 50, cacheWrite: 0 },
+            inputTokens: { total: 120, noCache: 120, cacheRead: 0, cacheWrite: 0 },
             outputTokens: { total: 5, text: 0, reasoning: 5 },
           },
         },
       ]);
     }
 
-    // Step 2：验证 FrozenPrefixContext 自动把第 2 次更新转为队尾 <context_update> 复述
-    assert.match(promptText, /<context_update action="updated" id="checklist:current" tag="checklist">/);
-    assert.match(promptText, /- \[x\] Inspect contracts/);
-    assert.match(promptText, /- \[~\] Implement feature/);
+    if (idx === 2) {
+      assert.match(promptText, /<context_update action="updated" id="checklist:current" tag="checklist">/);
+      assert.match(promptText, /- \[x\] Inspect contracts/);
+      assert.match(promptText, /- \[~\] Implement feature/);
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c2', input: JSON.stringify({ code: step2Code }) },
+        {
+          type: 'finish',
+          finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+          usage: {
+            inputTokens: { total: 150, noCache: 30, cacheRead: 120, cacheWrite: 0 },
+            outputTokens: { total: 5, text: 0, reasoning: 5 },
+          },
+        },
+      ]);
+    }
 
+    if (idx === 3) {
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        { type: 'text-start', id: 't3' },
+        { type: 'text-delta', id: 't3', delta: 'all steps finished' },
+        { type: 'text-end', id: 't3' },
+        {
+          type: 'finish',
+          finishReason: { unified: 'stop', raw: 'stop' },
+          usage: {
+            inputTokens: { total: 170, noCache: 20, cacheRead: 150, cacheWrite: 0 },
+            outputTokens: { total: 4, text: 4, reasoning: 0 },
+          },
+        },
+      ]);
+    }
+
+    assert.match(promptText, /new unrelated question/);
     return makeModelStream([
       { type: 'stream-start', warnings: [] },
-      { type: 'text-start', id: 't2' },
-      { type: 'text-delta', id: 't2', delta: 'progress saved' },
-      { type: 'text-end', id: 't2' },
+      { type: 'text-start', id: 't4' },
+      { type: 'text-delta', id: 't4', delta: 'fresh answer' },
+      { type: 'text-end', id: 't4' },
       {
         type: 'finish',
         finishReason: { unified: 'stop', raw: 'stop' },
         usage: {
-          inputTokens: { total: 90, noCache: 20, cacheRead: 70, cacheWrite: 0 },
+          inputTokens: { total: 190, noCache: 20, cacheRead: 170, cacheWrite: 0 },
+          outputTokens: { total: 3, text: 3, reasoning: 0 },
+        },
+      },
+    ]);
+  });
+
+  t.mock.method(localModel, 'doGenerate', async () => makeCompactResult('MID_RUN_COMPACT_SUMMARY'));
+
+  const bus = new InMemoryEventBus();
+  const session = await createAgentSession({
+    cwd,
+    eventBus: bus,
+    compaction: { enabled: true, contextWindow: 1000, reserveTokens: 200 },
+    features: [checklist],
+  });
+  t.after(() => session.close());
+
+  const run1 = await session.send({ prompt: 'build feature with checklist' });
+  assert.equal(run1.finalText, 'all steps finished');
+
+  // 大循环 #1 结束后：清单进入闭环态（保留最终 3/3 展示给用户，但从上下文逻辑视图卸载防跨轮残留）
+  assert.equal(changes.at(-1)?.closed, true);
+  assert.equal(changes.at(-1)?.counts.done, 3);
+  assert.equal(await readFile(persistPath, 'utf8'), '- [x] Inspect contracts\n- [x] Implement feature\n- [x] Run tests\n');
+  const snippetIdsAfterRun1 = session.context.getSnippets().map((s) => s.id);
+  assert.ok(snippetIdsAfterRun1.includes(CHECKLIST_GUIDE_SNIPPET_ID));
+  assert.equal(snippetIdsAfterRun1.includes(CHECKLIST_CURRENT_SNIPPET_ID), false);
+
+  // 大循环 #2 启动时：上一轮已闭环的 UI 清单自动清空
+  const run2 = await session.send({ prompt: 'new unrelated question' });
+  assert.equal(run2.finalText, 'fresh answer');
+  assert.equal(checklist.getItems().length, 0);
+  assert.equal(changes.at(-1)?.items.length, 0);
+  assert.equal(changes.at(-1)?.closed, false);
+});
+
+test('ChecklistFeature auto-closes unfinished items on run.completed so spinner never hangs after a turn ends', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-checklist-autoclose-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const changes: ChecklistChangeEvent[] = [];
+  const checklist = createChecklistFeature({
+    onChange: (event) => changes.push(event),
+  });
+
+  const partialCode = `
+    return await tools.call('checklist__update', {
+      items: [
+        { title: 'Done step', status: 'done' },
+        { title: 'Left spinning step', status: 'in_progress' },
+        { title: 'Unstarted step', status: 'pending' },
+      ],
+    });
+  `;
+
+  let stepCall = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    const idx = stepCall++;
+    if (idx === 0) {
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: partialCode }) },
+        {
+          type: 'finish',
+          finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+          usage: {
+            inputTokens: { total: 40, noCache: 40, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 5, text: 0, reasoning: 5 },
+          },
+        },
+      ]);
+    }
+    return makeModelStream([
+      { type: 'stream-start', warnings: [] },
+      { type: 'text-start', id: 't1' },
+      { type: 'text-delta', id: 't1', delta: 'stopped early without closing checklist' },
+      { type: 'text-end', id: 't1' },
+      {
+        type: 'finish',
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 60, noCache: 20, cacheRead: 40, cacheWrite: 0 },
           outputTokens: { total: 4, text: 4, reasoning: 0 },
         },
       },
     ]);
   });
 
-  t.mock.method(localModel, 'doGenerate', async () => makeCompactResult('COMPACT_SUMMARY'));
-
-  const bus = new InMemoryEventBus();
   const session = await createAgentSession({
     cwd,
-    eventBus: bus,
     compaction: { enabled: false },
     features: [checklist],
   });
   t.after(() => session.close());
 
-  const run = await session.send({ prompt: 'build feature with checklist' });
-  assert.equal(run.finalText, 'progress saved');
-  assert.equal(changes.length, 2);
-  assert.equal(changes[0]?.counts.inProgress, 1);
-  assert.equal(changes[1]?.counts.done, 1);
-  assert.equal(checklist.getItems()[0]?.status, 'done');
+  await session.send({ prompt: 'demo checklist' });
 
-  // 验证可选本地 Markdown 快照与最新状态一致
-  const savedMd = await readFile(persistPath, 'utf8');
-  assert.equal(savedMd, '- [x] Inspect contracts\n- [~] Implement feature\n- [ ] Run tests\n');
-
-  // 触发上下文压缩：旧轮次折叠为 context:summary，活跃 checklist:current 完整保留不被误删
-  const compactRes = await session.compact?.();
-  assert.equal(compactRes?.compacted, true);
-  const snippetIdsAfterCompact = session.context.getSnippets().map((s) => s.id);
-  assert.ok(snippetIdsAfterCompact.includes(CHECKLIST_GUIDE_SNIPPET_ID));
-  assert.ok(snippetIdsAfterCompact.includes('context:summary'));
-  assert.ok(snippetIdsAfterCompact.includes(CHECKLIST_CURRENT_SNIPPET_ID));
+  const finalState = changes.at(-1);
+  assert.ok(finalState);
+  assert.equal(finalState.closed, true);
+  assert.equal(finalState.counts.inProgress, 0);
+  assert.equal(finalState.counts.pending, 0);
+  assert.deepEqual(
+    finalState.items.map((item) => item.status),
+    ['done', 'skipped', 'skipped']
+  );
+  assert.equal(
+    session.context.getSnippets().some((s) => s.id === CHECKLIST_CURRENT_SNIPPET_ID),
+    false
+  );
 });
 
 test('checklist__update clears snippet and file when given an empty items array', async (t) => {
@@ -185,7 +304,8 @@ test('checklist__update clears snippet and file when given an empty items array'
   const persistPath = join(cwd, 'tasks.md');
   const bus = new InMemoryEventBus();
   const checklist = createChecklistFeature({ persistPath });
-  await checklist.attach?.(bus);
+  const detach = await checklist.attach?.(bus);
+  t.after(() => detach?.());
 
   const [updateTool] = checklist.getTools?.(bus) ?? [];
   assert.ok(updateTool);
