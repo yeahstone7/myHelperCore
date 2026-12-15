@@ -40,17 +40,23 @@ src/
 │       ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
 │       └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
 ├── skill/                    # 【独立特性模块】完全基于 AgentFeature 插座构建的技能扩展（可整目录插拔）
-│   ├── type/skill.ts         # SkillSpec 技能定义类型
+│   ├── type/skill.ts         # SkillSpec 与 ParsedSkillDocument 类型
+│   ├── loader.ts             # skills/<name>/SKILL.md 目录自动扫描与 frontmatter 解析
 │   └── index.ts              # createSkillFeature（预装/目录注入 + skill__activate/deactivate）
 ├── agent.ts                  # 极薄装配入口 runAgent（组装四层与 features 运行）
 ├── feature.ts                # 跨装配入口共享的 AgentFeature 工具收集与生命周期挂载辅助
-├── index.ts                  # CLI 入口
+├── index.ts                  # CLI 入口（自动加载 skills/ 目录并挂载 SkillFeature）
 ├── model.ts                  # OpenAI-compatible / oMLX 模型接入（读取 .env）
 ├── metrics.ts                # 跨文件共享的运行指标辅助函数
 └── tools.ts                  # 宿主基础工具实现（read / write / edit / bash）
+skills/                       # 【技能目录】每个子目录放 SKILL.md 与可选附带脚本，CLI 启动自动发现
+└── test/
+    ├── SKILL.md              # test 技能定义（YAML frontmatter + 执行说明）
+    └── test.ts               # 打印 Hello World 的示例 TypeScript 脚本
 tests/
 ├── event.test.ts             # 事件 Schema 校验、EventBus 屏障、BlockSnippet 聚合与 Feature 回滚单测
 ├── sandbox.test.ts           # 沙箱隔离、并发、超时、取消、内存/输出限制单测
+├── skill.test.ts             # SKILL.md 目录加载、多目录覆盖与 test 技能脚本端到端单测
 └── agent.test.ts             # 四层契约解耦、AgentLoop、流式消费与独立 SkillFeature 端到端单测
 ```
 

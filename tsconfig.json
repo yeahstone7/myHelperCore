@@ -8,5 +8,5 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "base/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "base/**/*.ts", "skills/**/*.ts", "tests/**/*.ts"]
 }

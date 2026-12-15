@@ -8,4 +8,14 @@ export interface SkillSpec {
   content: string;
   /** 为 true 时在会话启动即写入 instruction 稳定前缀槽位；默认 false（按需加载入 timeline 保 KV Cache）。 */
   alwaysActive?: boolean;
+  /** 可选：该技能在本地磁盘上的目录绝对路径（便于定位随技能附带的脚本与资源）。 */
+  dir?: string;
+}
+
+/** 解析单个 SKILL.md 文档后得到的元信息与正文。 */
+export interface ParsedSkillDocument {
+  name?: string;
+  description?: string;
+  alwaysActive?: boolean;
+  content: string;
 }

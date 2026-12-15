@@ -6,7 +6,8 @@ import type {
 } from '../contract/index.ts';
 import type { SkillSpec } from './type/skill.ts';
 
-export type { SkillSpec } from './type/skill.ts';
+export { loadSkillsFromDir, loadSkillsFromDirs, parseSkillMarkdown } from './loader.ts';
+export type { ParsedSkillDocument, SkillSpec } from './type/skill.ts';
 
 /**
  * 创建完全独立于 Core 的 Skill 可插拔特性：
@@ -44,7 +45,7 @@ async function emitInitialSkillSnippets(
         id: skillSnippetId(skill.name),
         slot: 'instruction',
         tag: 'skill',
-        attrs: { name: skill.name, description: skill.description },
+        attrs: buildSkillAttrs(skill),
         content: skill.content,
       },
     });
@@ -99,12 +100,16 @@ function createSkillTools(
             id: skillSnippetId(skill.name),
             slot: 'timeline',
             tag: 'skill',
-            attrs: { name: skill.name, description: skill.description },
+            attrs: buildSkillAttrs(skill),
             content: skill.content,
           },
         });
 
-        return { activated: skill.name, description: skill.description };
+        return {
+          activated: skill.name,
+          description: skill.description,
+          ...(skill.dir ? { dir: skill.dir } : {}),
+        };
       },
     },
     {
@@ -153,6 +158,15 @@ function resolveSkillOrThrow(catalog: Map<string, SkillSpec>, rawName: unknown):
     throw new Error(`Unknown skill: ${name}. Available: ${[...catalog.keys()].join(', ')}`);
   }
   return skill;
+}
+
+/** 构造 `<skill>` 语义块的 XML 属性集合，若存在本地目录则附带 dir 供定位随技能附带的脚本。 */
+function buildSkillAttrs(skill: SkillSpec): Record<string, string> {
+  return {
+    name: skill.name,
+    description: skill.description,
+    ...(skill.dir ? { dir: skill.dir } : {}),
+  };
 }
 
 /** 生成统一规范的技能 Snippet ID（确保激活与卸载使用同一键）。 */
