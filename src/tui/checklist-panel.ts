@@ -47,7 +47,7 @@ export class ChecklistPanel {
     }
 
     if (!this.cardText) {
-      const box = new Box(1, 0, styles.cardBg);
+      const box = new Box(2, 1, styles.cardBg);
       this.cardText = new Text('', 0, 0);
       box.addChild(this.cardText);
       this.slot.addChild(new Spacer(1));

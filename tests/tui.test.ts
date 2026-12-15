@@ -105,7 +105,14 @@ test('ChecklistPanel renders Antigravity-style live checklist states and collaps
   ];
   panel.update(inFlight, countChecklistStatuses(inFlight));
 
-  const activeText = stripTerminalSequences(slot.render(80).join('\n'));
+  const renderedLines = slot.render(80);
+  // 卡片每一行背景色均不能被行内样式的 \x1b[0m 提前冲断（仅允许行尾最终重置）
+  for (const line of renderedLines.slice(1)) {
+    assert.ok(line.startsWith('\x1b[48;5;235m'), `expected card background start on line: ${line}`);
+    assert.equal(line.slice(0, -4).includes('\x1b[0m'), false, `unexpected mid-line reset in: ${line}`);
+  }
+
+  const activeText = stripTerminalSequences(renderedLines.join('\n'));
   assert.match(activeText, /Checklist · 1\/5/);
   assert.match(activeText, /✓\s+Update core contracts/);
   assert.match(activeText, /⠋\s+Build ChecklistPanel/);
