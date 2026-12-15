@@ -554,6 +554,7 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
     [
       'snippet.upserted',
       'snippet.upserted',
+      'session.started',
       'user.message',
       'snippet.upserted',
       'tool.completed',

@@ -6,6 +6,7 @@ import type {
   ContextSnippet,
   EventSource,
   ModelStepCompletedEvent,
+  SessionStartedEvent,
   SnippetRemovedEvent,
   SnippetUpsertedEvent,
   StepMaterial,
@@ -52,6 +53,7 @@ export class SnippetContext implements AgentContext {
     this.detachCurrent?.();
 
     const unsubscribers: Unsubscribe[] = [
+      source.on('session.started', (e) => this.onSessionStarted(e)),
       source.on('user.message', (e) => this.onUserMessage(e)),
       source.on('tool.completed', (e) => this.onToolCompleted(e)),
       source.on('model.step.completed', (e) => this.onModelStepCompleted(e)),
@@ -90,6 +92,18 @@ export class SnippetContext implements AgentContext {
   /** 返回当前 timeline 槽位投影后的 ModelMessage 数组快照，便于测试与续聊读取。 */
   getMessages(): ModelMessage[] {
     return renderSnippets(this.snippets).messages;
+  }
+
+  /** 处理 session.started 事件：原地更新 instruction:base，保证事件回放可幂等恢复原始系统指令。 */
+  private onSessionStarted(event: SessionStartedEvent): void {
+    this.upsertSnippet({
+      id: 'instruction:base',
+      kind: 'instruction',
+      slot: 'instruction',
+      content: event.payload.instructions,
+      createdAt: event.timestamp,
+      source: event.source,
+    });
   }
 
   /** 处理 user.message 事件：拷贝消息数组封装为 MessageSnippet，若正处步内则暂存待本步封箱后追加。 */

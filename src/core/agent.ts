@@ -46,20 +46,36 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     verbose,
   });
 
-  // 3. 挂载扩展特性并启动大循环会话；若初始化中途异常立即回滚已建资源
+  // 3. 挂载扩展特性、发射 session.started 初始元信息并启动大循环会话；异常时回滚已建资源
+  let detachFeatures: (() => void) | undefined;
   try {
-    const detachFeatures = await attachFeatures(features, eventBus);
+    detachFeatures = await attachFeatures(features, eventBus);
+    const baseSnippet = context.getSnippets().find((s) => s.id === 'instruction:base');
+    const baseInstructions = baseSnippet?.kind === 'instruction' ? baseSnippet.content : '';
+    await eventBus.emit({
+      type: 'session.started',
+      source: 'system',
+      timestamp: Date.now(),
+      payload: {
+        model: OMLX_MODEL,
+        cwd,
+        instructions: baseInstructions,
+      },
+    });
+
+    const cleanupFeatures = detachFeatures;
     return new AgentSessionRuntime({
       bus: eventBus,
       context,
       consumer,
       producer,
       onClose: () => {
-        detachFeatures();
+        cleanupFeatures();
         detachContext();
       },
     });
   } catch (error) {
+    detachFeatures?.();
     await consumer.close?.();
     detachContext();
     throw error;

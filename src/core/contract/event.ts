@@ -90,6 +90,17 @@ export interface RunCompletedEvent extends BaseAgentEvent {
   };
 }
 
+/** 会话启动完成后的初始语义事件（记录模型、工作区与基础系统指令，使事件日志完整自包含）。 */
+export interface SessionStartedEvent extends BaseAgentEvent {
+  type: 'session.started';
+  payload: {
+    model: string;
+    cwd: string;
+    /** 本会话的基础系统核心指令文本（对应 instruction:base）。 */
+    instructions: string;
+  };
+}
+
 /** 整场 Agent 会话关闭时的收尾语义事件。 */
 export interface SessionEndedEvent extends BaseAgentEvent {
   type: 'session.ended';
@@ -104,6 +115,7 @@ export interface SessionEndedEvent extends BaseAgentEvent {
 
 /** 全部强类型领域事件联合。 */
 export type AgentEvent =
+  | SessionStartedEvent
   | UserMessageEvent
   | ModelStepCompletedEvent
   | ToolCompletedEvent

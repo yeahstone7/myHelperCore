@@ -293,7 +293,7 @@ function classifyError(dumped: unknown, deadline: number, timeoutMs: number): Ev
   return { exitCode: 1, failure: formatError(dumped) };
 }
 
-/** 将 QuickJS 导出的异常对象格式化为可读错误文本，并附带 agent.js 行列号（限 2000 字符）。 */
+/** 将 QuickJS 导出的异常对象格式化为可读错误文本，并附带 agent.js 行列号与常见踩坑提示（限 2000 字符）。 */
 function formatError(dumped: unknown): string {
   if (dumped && typeof dumped === 'object') {
     const err = dumped as { name?: unknown; message?: unknown; stack?: unknown };
@@ -302,7 +302,16 @@ function formatError(dumped: unknown): string {
     const head = message ? `${name}: ${message}` : name;
     const stack = typeof err.stack === 'string' ? err.stack : '';
     const loc = stack.match(/agent\.js:\d+(?::\d+)?/)?.[0];
-    return (loc ? `${head} (${loc})` : head).slice(0, 2000);
+    const base = loc ? `${head} (${loc})` : head;
+
+    // 针对模型高频误将局部变量命名为 tools 触发 TDZ 的场景，附加明确修复提示
+    if (name === 'ReferenceError' && /\btools\b.*not initialized/i.test(message)) {
+      return `${base}\nHint: Do not declare a local variable named "tools" (it shadows the global tools object). Rename your local variable (e.g. "domainTools").`.slice(
+        0,
+        2000
+      );
+    }
+    return base.slice(0, 2000);
   }
   return String(dumped).slice(0, 2000);
 }

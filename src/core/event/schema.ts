@@ -45,6 +45,17 @@ const toolExecutionRecordSchema = z.object({
   innerCalls: z.record(z.string(), z.number()).optional(),
 });
 
+/** `session.started` 领域事件校验 Schema。 */
+export const sessionStartedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('session.started'),
+  payload: z.object({
+    model: z.string().min(1),
+    cwd: z.string().min(1),
+    instructions: z.string(),
+  }),
+});
+
 /** `user.message` 领域事件校验 Schema。 */
 export const userMessageEventSchema = z.object({
   ...baseEnvelopeFields,
@@ -126,6 +137,7 @@ export const sessionEndedEventSchema = z.object({
 
 /** 全量领域事件联合 Schema（按 type 字段判别分支）。 */
 export const agentEventSchema = z.discriminatedUnion('type', [
+  sessionStartedEventSchema,
   userMessageEventSchema,
   modelStepCompletedEventSchema,
   toolCompletedEventSchema,

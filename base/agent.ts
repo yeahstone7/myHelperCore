@@ -44,20 +44,36 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
     initialInnerHelperCalls: { read: 0, write: 0, edit: 0, bash: 0 },
   });
 
-  // 3. 挂载扩展特性并启动大循环会话；初始化异常时回滚资源
+  // 3. 挂载扩展特性、发射 session.started 并启动大循环会话；初始化异常时回滚资源
+  let detachFeatures: (() => void) | undefined;
   try {
-    const detachFeatures = await attachFeatures(features, eventBus);
+    detachFeatures = await attachFeatures(features, eventBus);
+    const baseSnippet = context.getSnippets().find((s) => s.id === 'instruction:base');
+    const baseInstructions = baseSnippet?.kind === 'instruction' ? baseSnippet.content : '';
+    await eventBus.emit({
+      type: 'session.started',
+      source: 'system',
+      timestamp: Date.now(),
+      payload: {
+        model: OMLX_MODEL,
+        cwd,
+        instructions: baseInstructions,
+      },
+    });
+
+    const cleanupFeatures = detachFeatures;
     return new AgentSessionRuntime({
       bus: eventBus,
       context,
       consumer,
       producer,
       onClose: () => {
-        detachFeatures();
+        cleanupFeatures();
         detachContext();
       },
     });
   } catch (error) {
+    detachFeatures?.();
     await consumer.close?.();
     detachContext();
     throw error;

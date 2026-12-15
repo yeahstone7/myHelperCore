@@ -31,6 +31,7 @@ function buildCodeModeSystemPrompt(options: AgentSessionOptions): string {
     'CRITICAL: Your ONLY registered tool is `run_js`. NEVER call `tools.read`, `tools.write`, `tools.edit`, `tools.bash`, `read`, `write`, `edit`, or `bash` directly as tool names.',
     'Every action MUST be executed by calling `run_js({ code })`, passing the JavaScript body of an async function (use `await` and `return`, no Markdown fences).',
     'Each `run_js` call runs in a fresh QuickJS WASM sandbox with fresh globals; workspace files persist. Standard ECMAScript is available; no Node imports, `require`, `process`, timers, or `fetch`.',
+    'NEVER declare a local variable named `tools` (e.g. `const tools = ...` or `const [..., tools] = ...`); doing so shadows the global `tools` object in a JS TDZ and throws `ReferenceError: tools is not initialized`.',
     '',
     'Inside `run_js` JavaScript code, these pre-bound globals are available:',
     '```js',

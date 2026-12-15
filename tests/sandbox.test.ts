@@ -104,6 +104,11 @@ test('invalid input, syntax, runtime and OOM errors are contained and returned t
     assert.match(r.output, match);
   }
   assert.equal((await runner.run('return "alive"')).output, 'alive');
+
+  const shadowErr = await runner.run('const [tools] = await Promise.all([tools.list({})]); return tools;');
+  assert.equal(shadowErr.exitCode, 1);
+  assert.match(shadowErr.output, /ReferenceError: tools is not initialized/);
+  assert.match(shadowErr.output, /Hint: Do not declare a local variable named "tools"/);
 });
 
 test('deadline covers sync loops, loops after await, and stalled promises, then recovers', async (t) => {

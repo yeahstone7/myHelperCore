@@ -98,6 +98,7 @@ test('createJsonlLoggerFeature persists full ordered AgentEvent stream to .myhel
     parsed.map((e) => e.type),
     [
       'snippet.upserted',
+      'session.started',
       'user.message',
       'snippet.upserted',
       'tool.completed',
@@ -107,4 +108,9 @@ test('createJsonlLoggerFeature persists full ordered AgentEvent stream to .myhel
       'session.ended',
     ]
   );
+
+  const started = parsed.find((e) => e.type === 'session.started');
+  assert.ok(started && started.type === 'session.started');
+  assert.equal(started.payload.cwd, cwd);
+  assert.match(started.payload.instructions, /run_js/);
 });
