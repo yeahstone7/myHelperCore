@@ -1,8 +1,8 @@
-# myHelperCore 架构契约规范（`src/contract/`）
+# myHelperCore 架构契约规范（`src/core/contract/`）
 
 本目录是整个仓库的**最高稳定层与唯一跨层契约中心**。
 
-它只存放纯 TypeScript 接口与类型定义（零运行时代码、零外部实现依赖），将 Agent 彻底拆解为相互解耦的四层：**事件源（Event）**、**原材料（Context）**、**生产（Producer）**、**消费（Consumer）**，并通过 **`AgentFeature` 通用扩展插座**支撑上层特性（如 `src/skill/`、未来的 Memory / Rules / Todo 等）完全独立于 Core 演进。
+它只存放纯 TypeScript 接口与类型定义（零运行时代码、零外部实现依赖），将 Core 引擎（`src/core/`）彻底拆解为相互解耦的四层：**事件源（Event）**、**原材料（Context）**、**生产（Producer）**、**消费（Consumer）**，并通过 **`AgentFeature` 通用扩展插座**支撑上层特性（`src/features/*`，如 `src/features/skill/` 及未来的 Memory / Rules / Todo 等）完全独立于 Core 演进。
 
 ---
 
@@ -10,33 +10,36 @@
 
 ```mermaid
 flowchart TD
-    C["src/contract/ 全局纯契约层 (零运行时代码)"]
-    EVT["src/event/ 事件源层 (InMemoryEventBus + Zod 事件 Schema)"]
-    CTX["src/context/ 原材料层 (主动订阅事件 -> 聚合 Snippet[] -> 渲染 StepMaterial)"]
-    PRD["src/producer/ 生产层 (AgentLoop + 单步流式推理 + 发射轮次事件)"]
-    CON["src/consumer/ 消费层 (展示 / 执行工具与沙箱 / 发射 tool.completed)"]
-    FEA["独立特性扩展 (如 src/skill/，仅面向 AgentFeature 编程)"]
-    ASM["装配入口 (src/agent.ts / base/agent.ts / 未来新场景)"]
+    C["src/core/contract/ 全局纯契约层 (零运行时代码)"]
+    EVT["src/core/event/ 事件源层 (InMemoryEventBus + Zod Schema)"]
+    CTX["src/core/context/ 原材料层 (主动订阅事件 -> 聚合 Snippet[] -> 渲染 StepMaterial)"]
+    PRD["src/core/producer/ 生产层 (AgentLoop + 单步流式推理 + 发射轮次事件)"]
+    CON["src/core/consumer/ 消费层 (展示 / 执行工具与沙箱 / 发射 tool.completed)"]
+    SHR["src/core/shared/ Core 基础共享设施 (feature-host / tools / model / metrics)"]
+    FEA["src/features/* 独立特性扩展 (如 skill/，仅面向 AgentFeature 编程)"]
+    ASM["装配入口 (src/core/agent.ts / base/agent.ts / src/index.ts)"]
 
     EVT -->|import type| C
     CTX -->|import type| C
     PRD -->|import type| C
     CON -->|import type| C
+    SHR -->|import type| C
     FEA -->|import type| C
 
     ASM --> EVT
     ASM --> CTX
     ASM --> PRD
     ASM --> CON
+    ASM --> SHR
     ASM -. 可选挂载 features .-> FEA
 ```
 
 ### 依赖铁律（Dependency Inversion）
-1. **`src/contract/` 零向外依赖**：只引用自身文件与底层协议类型（如 `ai` 类型），**严禁** `import` 任何具体实现层，也**严禁**硬编码具体业务特性名（如 Skill）。
-2. **四层与特性模块之间严格零横向依赖**：`src/event/`、`src/context/`、`src/producer/`、`src/consumer/`、`src/skill/` 彼此互不引用，全部只面向 `src/contract/` 编程。
-3. **跨层契约 vs 局部类型**：跨层通用契约放 `src/contract/`；仅属于某实现的构造配置、数据模型或内部协议放对应模块的 `type/` 子目录。
-4. **Core 零特性硬编码**：Core 只提供三个通用插座——通用语义块 `BlockSnippet`、通用片段事件 `snippet.upserted` / `snippet.removed`、`AgentFeature` 扩展契约。删掉任意上层特性目录（如 `src/skill/`），Core 仍可零改动通过编译与全部核心测试。
-5. **外层装配入口负责连线**：如 `src/agent.ts`、`base/agent.ts` 创建 `EventBus`，收集特性提供的领域工具，调用 `context.attach(eventBus)` 与 `attachFeatures(features, eventBus)`，装配消费者与生产者，并在 `finally` 中统一 `flush`、`close` 与逆序解绑。
+1. **`src/core/contract/` 零向外依赖**：只引用自身文件与底层协议类型（如 `ai` 类型），**严禁** `import` 任何具体实现层，也**严禁**硬编码具体业务特性名（如 Skill）。
+2. **四层与特性模块之间严格零横向依赖**：`src/core/event/`、`src/core/context/`、`src/core/producer/`、`src/core/consumer/`、`src/features/*` 彼此互不引用，全部只面向 `src/core/contract/` 编程（消费层沙箱可单向引用 `src/core/shared/tools.ts`）。
+3. **跨层契约 vs 局部类型**：跨层通用契约放 `src/core/contract/`；仅属于某实现的构造配置、数据模型或内部协议放对应模块的 `type/` 子目录。
+4. **Core 零特性硬编码**：`src/core/` 只提供三个通用插座——通用语义块 `BlockSnippet`、通用片段事件 `snippet.upserted` / `snippet.removed`、`AgentFeature` 扩展契约与通用宿主挂载器 `src/core/shared/feature-host.ts`。删掉 `src/features/` 下任意特性目录，Core 仍可零改动通过编译与全部核心测试。
+5. **外层装配入口负责连线**：如 `src/core/agent.ts`、`base/agent.ts` 创建 `EventBus`，通过 `feature-host.ts` 收集特性提供的领域工具并挂载 `features`，调用 `context.attach(eventBus)`，装配消费者与生产者，并在 `finally` 中统一 `flush`、`close` 与逆序解绑。
 
 ---
 
@@ -47,7 +50,7 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant ASM as 装配入口 (runAgent)
-    participant FEA as 扩展特性 (如 SkillFeature)
+    participant FEA as 扩展特性 (src/features/*)
     participant BUS as 事件源层 (EventBus)
     participant CTX as 原材料层 (SnippetContext)
     participant PRD as 生产层 (AgentProducer)

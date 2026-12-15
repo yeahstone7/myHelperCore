@@ -4,7 +4,7 @@ import type {
   EventBus,
   EventEmitter,
   Unsubscribe,
-} from './contract/index.ts';
+} from '../contract/index.ts';
 
 /** 收集所有扩展特性暴露的领域工具并与外部传入的 extraTools 合并。 */
 export function collectFeatureTools(

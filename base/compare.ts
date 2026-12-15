@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { runAgent } from '../src/agent.ts';
-import type { DomainToolSpec } from '../src/contract/tools.ts';
+import { runAgent } from '../src/core/agent.ts';
+import type { DomainToolSpec } from '../src/core/contract/tools.ts';
 import { runBaseAgent } from './agent.ts';
 import type { CompareTask, Row } from './type/compare.ts';
 

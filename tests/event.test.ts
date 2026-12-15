@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SnippetContext } from '../src/context/snippet-context.ts';
-import type { AgentEvent } from '../src/contract/event.ts';
-import { InMemoryEventBus } from '../src/event/bus.ts';
-import { validateAgentEvent } from '../src/event/schema.ts';
-import { attachFeatures } from '../src/feature.ts';
+import { SnippetContext } from '../src/core/context/snippet-context.ts';
+import type { AgentEvent } from '../src/core/contract/event.ts';
+import { InMemoryEventBus } from '../src/core/event/bus.ts';
+import { validateAgentEvent } from '../src/core/event/schema.ts';
+import { attachFeatures } from '../src/core/shared/feature-host.ts';
 
 test('event schema validates valid domain events and rejects malformed payloads', () => {
   const valid = validateAgentEvent({

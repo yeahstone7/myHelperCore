@@ -1,8 +1,8 @@
 import { jsonSchema, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
-import { CompositeStreamConsumer } from '../src/consumer/composite.ts';
-import { ToolCallConsumer } from '../src/consumer/tool-call.ts';
-import { normalizePromptInput, SnippetContext } from '../src/context/snippet-context.ts';
+import { CompositeStreamConsumer } from '../src/core/consumer/composite.ts';
+import { ToolCallConsumer } from '../src/core/consumer/tool-call.ts';
+import { normalizePromptInput, SnippetContext } from '../src/core/context/snippet-context.ts';
 import type {
   AgentRunResult,
   EventEmitter,
@@ -11,12 +11,12 @@ import type {
   ToolCallInvocation,
   ToolExecutionOutcome,
   Unsubscribe,
-} from '../src/contract/index.ts';
-import { InMemoryEventBus } from '../src/event/bus.ts';
-import { attachFeatures, collectFeatureTools } from '../src/feature.ts';
-import { localModel, OMLX_MODEL } from '../src/model.ts';
-import { AiSdkAgentProducer } from '../src/producer/agent-loop.ts';
-import { execBash, execEdit, execRead, execWrite } from '../src/tools.ts';
+} from '../src/core/contract/index.ts';
+import { InMemoryEventBus } from '../src/core/event/bus.ts';
+import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
+import { attachFeatures, collectFeatureTools } from '../src/core/shared/feature-host.ts';
+import { localModel, OMLX_MODEL } from '../src/core/shared/model.ts';
+import { execBash, execEdit, execRead, execWrite } from '../src/core/shared/tools.ts';
 
 /**
  * 主函数：装配传统 4 工具对照组的事件源、SnippetContext、可插拔特性与并行工具消费端，

@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runAgent } from '../src/agent.ts';
-import { localModel } from '../src/model.ts';
+import { runAgent } from '../src/core/agent.ts';
+import { localModel } from '../src/core/shared/model.ts';
 import {
   createSkillFeature,
   loadSkillsFromDir,
   loadSkillsFromDirs,
   parseSkillMarkdown,
-} from '../src/skill/index.ts';
+} from '../src/features/skill/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;

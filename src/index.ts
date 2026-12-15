@@ -2,10 +2,10 @@ import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { runAgent } from './agent.ts';
-import { ConsoleStreamConsumer } from './consumer/console.ts';
-import { requestedCalls } from './metrics.ts';
-import { createSkillFeature, loadSkillsFromDirs } from './skill/index.ts';
+import { runAgent } from './core/agent.ts';
+import { ConsoleStreamConsumer } from './core/consumer/console.ts';
+import { requestedCalls } from './core/shared/metrics.ts';
+import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
 
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
 

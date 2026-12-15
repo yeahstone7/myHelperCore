@@ -9,9 +9,9 @@ import type {
   Unsubscribe,
 } from './contract/index.ts';
 import { InMemoryEventBus } from './event/bus.ts';
-import { attachFeatures, collectFeatureTools } from './feature.ts';
-import { localModel, OMLX_MODEL } from './model.ts';
 import { AiSdkAgentProducer } from './producer/agent-loop.ts';
+import { attachFeatures, collectFeatureTools } from './shared/feature-host.ts';
+import { localModel, OMLX_MODEL } from './shared/model.ts';
 
 /**
  * 主函数：装配四层模块（事件源 event / 原材料 context / 消费 consumer / 生产 producer）与可插拔特性（features），

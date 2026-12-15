@@ -6,58 +6,62 @@
 
 ```text
 src/
-├── contract/                 # 【全局契约层】纯抽象接口与架构规范（零运行时代码，全仓最高稳定层）
-│   ├── README.md             # 完整架构文档、四层事件闭环时序与契约约束
-│   ├── index.ts              # 契约统一类型出口
-│   ├── event.ts              # 事件源契约：AgentEvent、EventSource、EventEmitter、EventBus
-│   ├── context.ts            # 原材料契约：AgentContext、ContextSnippet、BlockSnippet、StepMaterial
-│   ├── feature.ts            # 可插拔特性契约：AgentFeature（事件总线 + 领域工具双插座）
-│   ├── producer.ts           # 生产层契约：AgentProducer
-│   ├── consumer.ts           # 消费层契约：StreamConsumer、StreamChunk、ToolExecutionRecord 等
-│   ├── agent.ts              # 统一运行配置与标准结果契约：RunAgentOptions、AgentRunResult 等
-│   └── tools.ts              # 外部领域工具与宿主原语契约：DomainToolSpec 等
-├── event/                    # 【事件源层】强类型领域事件总线与 Zod Schema 校验
-│   ├── type/event.ts         # EventBus 构造配置
-│   ├── schema.ts             # 全量领域事件 Zod Schema 与 validateAgentEvent
-│   └── bus.ts                # InMemoryEventBus（await emit 同步屏障 + 事件历史）
-├── context/                  # 【原材料层】主动订阅事件源，聚合 Snippet[] 并投影渲染
-│   ├── type/context.ts       # SnippetContext 构造配置
-│   ├── snippet-context.ts    # SnippetContext（Instruction/Message/Turn/Block Snippet 聚合）
-│   └── code-mode.ts          # Code-Mode 系统提示词与 run_js Schema
-├── producer/                 # 【生产层】内置 AgentLoop、单步流式推理与事件发射
-│   ├── type/producer.ts      # 具体实现的配置与内部运行态类型
-│   └── agent-loop.ts         # AiSdkAgentProducer（仅向内依赖 src/contract/）
-├── consumer/                 # 【消费层】一切由模型输出驱动的展示、执行与事件发射副作用
-│   ├── type/consumer.ts      # 具体消费者的局部构造配置
-│   ├── composite.ts          # 组合广播与 settleStep/flush/close 协调消费者
-│   ├── console.ts            # 终端 stdout/stderr 全事件打印消费者
-│   ├── tool-call.ts          # 通用工具调用消费者（执行后发射 tool.completed）
-│   ├── run-js.ts             # RunJsConsumer（沙箱执行消费与生命周期管理）
-│   └── sandbox/              # QuickJS WASM Worker 隔离沙箱
-│       ├── type/
-│       │   ├── protocol.ts   # 主线程 <-> Worker 通信协议类型
-│       │   └── runtime.ts    # QuickJS 沙箱运行期内部类型
-│       ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
-│       └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
-├── skill/                    # 【独立特性模块】完全基于 AgentFeature 插座构建的技能扩展（可整目录插拔）
-│   ├── type/skill.ts         # SkillSpec 与 ParsedSkillDocument 类型
-│   ├── loader.ts             # skills/<name>/SKILL.md 目录自动扫描与 frontmatter 解析
-│   └── index.ts              # createSkillFeature（预装/目录注入 + skill__activate/deactivate）
-├── agent.ts                  # 极薄装配入口 runAgent（组装四层与 features 运行）
-├── feature.ts                # 跨装配入口共享的 AgentFeature 工具收集与生命周期挂载辅助
-├── index.ts                  # CLI 入口（自动加载 skills/ 目录并挂载 SkillFeature）
-├── model.ts                  # OpenAI-compatible / oMLX 模型接入（读取 .env）
-├── metrics.ts                # 跨文件共享的运行指标辅助函数
-└── tools.ts                  # 宿主基础工具实现（read / write / edit / bash）
-skills/                       # 【技能目录】每个子目录放 SKILL.md 与可选附带脚本，CLI 启动自动发现
+├── core/                         # 【Core 引擎本体】对具体业务特性零感知，整目录高内聚可复用
+│   ├── agent.ts                  # Core 装配主入口 runAgent（组装四层与 features 运行）
+│   ├── contract/                 # 【全局契约层】纯抽象接口与架构规范（零运行时代码）
+│   │   ├── README.md             # 完整架构文档、四层事件闭环时序与契约约束
+│   │   ├── index.ts              # 契约统一类型出口
+│   │   ├── event.ts              # 事件源契约：AgentEvent、EventSource、EventEmitter、EventBus
+│   │   ├── context.ts            # 原材料契约：AgentContext、ContextSnippet、BlockSnippet、StepMaterial
+│   │   ├── feature.ts            # 可插拔特性契约：AgentFeature（事件总线 + 领域工具双插座）
+│   │   ├── producer.ts           # 生产层契约：AgentProducer
+│   │   ├── consumer.ts           # 消费层契约：StreamConsumer、StreamChunk、ToolExecutionRecord 等
+│   │   ├── agent.ts              # 统一运行配置与标准结果契约：RunAgentOptions、AgentRunResult 等
+│   │   └── tools.ts              # 外部领域工具与宿主原语契约：DomainToolSpec 等
+│   ├── event/                    # 【事件源层】强类型领域事件总线与 Zod Schema 校验
+│   │   ├── type/event.ts         # EventBus 构造配置
+│   │   ├── schema.ts             # 全量领域事件 Zod Schema 与 validateAgentEvent
+│   │   └── bus.ts                # InMemoryEventBus（await emit 同步屏障 + 事件历史）
+│   ├── context/                  # 【原材料层】主动订阅事件源，聚合 Snippet[] 并投影渲染
+│   │   ├── type/context.ts       # SnippetContext 构造配置
+│   │   ├── snippet-context.ts    # SnippetContext（Instruction/Message/Turn/Block Snippet 聚合）
+│   │   └── code-mode.ts          # Code-Mode 系统提示词与 run_js Schema
+│   ├── producer/                 # 【生产层】内置 AgentLoop、单步流式推理与事件发射
+│   │   ├── type/producer.ts      # 具体实现的配置与内部运行态类型
+│   │   └── agent-loop.ts         # AiSdkAgentProducer（仅向内依赖 src/core/contract/）
+│   ├── consumer/                 # 【消费层】一切由模型输出驱动的展示、执行与事件发射副作用
+│   │   ├── type/consumer.ts      # 具体消费者的局部构造配置
+│   │   ├── composite.ts          # 组合广播与 settleStep/flush/close 协调消费者
+│   │   ├── console.ts            # 终端 stdout/stderr 全事件打印消费者
+│   │   ├── tool-call.ts          # 通用工具调用消费者（执行后发射 tool.completed）
+│   │   ├── run-js.ts             # RunJsConsumer（沙箱执行消费与生命周期管理）
+│   │   └── sandbox/              # QuickJS WASM Worker 隔离沙箱
+│   │       ├── type/
+│   │       │   ├── protocol.ts   # 主线程 <-> Worker 通信协议类型
+│   │       │   └── runtime.ts    # QuickJS 沙箱运行期内部类型
+│   │       ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
+│   │       └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
+│   └── shared/                   # 【Core 共享基础设施】仅向内依赖 src/core/contract/
+│       ├── feature-host.ts       # AgentFeature 通用插件宿主（工具收集、顺序挂载、逆序解绑与回滚）
+│       ├── tools.ts              # 宿主基础工具实现（read / write / edit / bash）
+│       ├── model.ts              # OpenAI-compatible / oMLX 模型接入（读取 .env）
+│       └── metrics.ts            # 跨文件共享的运行指标辅助函数
+├── features/                     # 【可插拔特性扩展层】全部仅面向 src/core/contract/ 编程
+│   └── skill/                    # 技能扩展特性（可整目录插拔）
+│       ├── type/skill.ts         # SkillSpec 与 ParsedSkillDocument 类型
+│       ├── loader.ts             # skills/<name>/SKILL.md 目录自动扫描与 frontmatter 解析
+│       └── index.ts              # createSkillFeature（预装/目录注入 + skill__activate/deactivate）
+└── index.ts                      # 【应用外壳】CLI 入口（自动加载 skills/ 并挂载 SkillFeature）
+skills/                           # 【技能目录】每个子目录放 SKILL.md 与可选附带脚本，CLI 启动自动发现
 └── test/
-    ├── SKILL.md              # test 技能定义（YAML frontmatter + 执行说明）
-    └── test.ts               # 打印 Hello World 的示例 TypeScript 脚本
+    ├── SKILL.md                  # test 技能定义（YAML frontmatter + 执行说明）
+    └── test.ts                   # 打印 Hello World 的示例 TypeScript 脚本
+base/                             # 传统 4 工具对照组与长程 A/B 对比脚本
 tests/
-├── event.test.ts             # 事件 Schema 校验、EventBus 屏障、BlockSnippet 聚合与 Feature 回滚单测
-├── sandbox.test.ts           # 沙箱隔离、并发、超时、取消、内存/输出限制单测
-├── skill.test.ts             # SKILL.md 目录加载、多目录覆盖与 test 技能脚本端到端单测
-└── agent.test.ts             # 四层契约解耦、AgentLoop、流式消费与独立 SkillFeature 端到端单测
+├── event.test.ts                 # 事件 Schema 校验、EventBus 屏障、BlockSnippet 聚合与 Feature 回滚单测
+├── sandbox.test.ts               # 沙箱隔离、并发、超时、取消、内存/输出限制单测
+├── skill.test.ts                 # SKILL.md 目录加载、多目录覆盖与 test 技能脚本端到端单测
+└── agent.test.ts                 # 四层契约解耦、AgentLoop、流式消费与独立 SkillFeature 端到端单测
 ```
 
 ## 快速开始

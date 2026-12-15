@@ -1,4 +1,4 @@
-import type { AgentRunResult, DomainToolSpec } from '../../src/contract/index.ts';
+import type { AgentRunResult, DomainToolSpec } from '../../src/core/contract/index.ts';
 
 /** 单项任务的外部客观验收结果。 */
 export interface TaskGrade {

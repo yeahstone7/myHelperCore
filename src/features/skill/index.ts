@@ -3,7 +3,7 @@ import type {
   DomainToolSpec,
   EventBus,
   EventEmitter,
-} from '../contract/index.ts';
+} from '../../core/contract/index.ts';
 import type { SkillSpec } from './type/skill.ts';
 
 export { loadSkillsFromDir, loadSkillsFromDirs, parseSkillMarkdown } from './loader.ts';
