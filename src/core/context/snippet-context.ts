@@ -72,9 +72,14 @@ export class SnippetContext implements AgentContext {
     return detach;
   }
 
+  /** 标记上下文进入第 step 轮推理态，使步内动态 timeline 片段延后至本步封箱后追加。 */
+  beginStep(step: number): void {
+    this.inFlightStep = step;
+  }
+
   /** 为第 step 轮将当前 Snippet[] 投影渲染为不可变的 StepMaterial 快照。 */
   prepare(step: number): StepMaterial {
-    this.inFlightStep = step;
+    this.beginStep(step);
     const { instructions, messages } = renderSnippets(this.snippets);
 
     return {
@@ -214,27 +219,32 @@ function renderSnippets(snippets: readonly ContextSnippet[]): {
       }
       continue;
     }
-
-    switch (snippet.kind) {
-      case 'message':
-        messages.push(...snippet.messages);
-        break;
-      case 'turn':
-        messages.push(...snippet.assistantMessages);
-        if (snippet.toolResults.length > 0) {
-          messages.push({ role: 'tool', content: [...snippet.toolResults] });
-        }
-        break;
-      case 'block':
-        messages.push({ role: 'user', content: formatBlockSnippet(snippet) });
-        break;
-    }
+    messages.push(...renderTimelineSnippet(snippet));
   }
 
   return {
     instructions: instructionParts.join('\n\n'),
     messages,
   };
+}
+
+/** 将单个 timeline 槽位的 Snippet 展开为对应的 ModelMessage 数组片段（供逻辑与冻结双视图共享）。 */
+export function renderTimelineSnippet(snippet: ContextSnippet): ModelMessage[] {
+  switch (snippet.kind) {
+    case 'message':
+      return [...snippet.messages];
+    case 'turn': {
+      const out: ModelMessage[] = [...snippet.assistantMessages];
+      if (snippet.toolResults.length > 0) {
+        out.push({ role: 'tool', content: [...snippet.toolResults] });
+      }
+      return out;
+    }
+    case 'block':
+      return [{ role: 'user', content: formatBlockSnippet(snippet) }];
+    default:
+      return [];
+  }
 }
 
 /** 将通用 BlockSnippet 格式化为带 XML 边界标签与可选属性的结构化文本块。 */

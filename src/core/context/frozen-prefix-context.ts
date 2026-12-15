@@ -1,4 +1,4 @@
-import type { ModelMessage } from 'ai';
+import type { ModelMessage, ToolSet } from 'ai';
 import type {
   AgentContext,
   BlockSnippet,
@@ -8,18 +8,20 @@ import type {
   StepMaterial,
   Unsubscribe,
 } from '../contract/index.ts';
-import { formatBlockSnippet } from './snippet-context.ts';
+import { formatBlockSnippet, renderTimelineSnippet } from './snippet-context.ts';
 
 /**
  * 冻结前缀上下文装饰器（物理缓存视图）：
- * 包装任意逻辑态 AgentContext（如 SnippetContext），在第 0 轮拍板冻结系统前缀，
- * 后续每轮对比第 n 轮与第 n+1 轮逻辑快照的 Snippet 级语义差异（added / updated / removed），
+ * 包装任意逻辑态 AgentContext（如 SnippetContext），在第 0 轮拍板冻结系统前缀与工具声明，
+ * 后续每轮仅同步轮次态（免去全量重渲染），对比第 n 轮与第 n+1 轮逻辑快照的 Snippet 级语义差异，
  * 将破坏前缀的变更转为 `<context_update>` 用户消息追加到队尾，严格保持前缀 Append-Only 以保 KV Cache。
  */
 export class FrozenPrefixContext implements AgentContext {
   private readonly logical: AgentContext;
   /** 首轮拍板冻结的顶层系统提示词（在 rebaseline() 前永不修改）。 */
   private frozenInstructions: string | null = null;
+  /** 首轮拍板冻结的工具 Schema 声明（跨轮复用，避免重复调用里层全量渲染）。 */
+  private frozenTools: ToolSet | null = null;
   /** 严格只追加（Append-Only）的消息时间线快照，确保历史前缀零击穿。 */
   private frozenMessages: ModelMessage[] = [];
   /** 上一轮（第 n 轮）已同步的逻辑 Snippet 快照，用于与第 n+1 轮做 O(N) 语义对比。 */
@@ -35,24 +37,29 @@ export class FrozenPrefixContext implements AgentContext {
     return this.logical.attach(source);
   }
 
+  /** 将轮次开始信号透传给底层逻辑视图，支持装饰器多层嵌套组合。 */
+  beginStep(step: number): void {
+    this.logical.beginStep?.(step);
+  }
+
   /**
    * 为第 step 轮生成 KV Cache 友好的不可变 StepMaterial：
-   * 首轮拍板建立冻结前缀；后续轮次对比逻辑快照差异并将变更以追加方式写入队尾。
+   * 首轮拍板建立冻结前缀；后续轮次直接通过 beginStep 同步轮次态并仅追加增量差异（零全量重渲染）。
    */
   async prepare(step: number): Promise<StepMaterial> {
-    const logicalMaterial = await this.logical.prepare(step);
-    const currentSnippets = this.logical.getSnippets();
-
     if (this.frozenInstructions === null) {
-      this.captureBaseline(logicalMaterial, currentSnippets);
+      const baseline = await this.logical.prepare(step);
+      this.captureBaseline(baseline, this.logical.getSnippets());
     } else {
-      this.appendRoundDelta(currentSnippets);
+      const tools = await this.syncStepAndGetTools(step);
+      this.frozenTools = tools;
+      this.appendRoundDelta(this.logical.getSnippets());
     }
 
     return {
       instructions: this.frozenInstructions!,
       messages: [...this.frozenMessages],
-      tools: logicalMaterial.tools,
+      tools: this.frozenTools!,
     };
   }
 
@@ -64,15 +71,27 @@ export class FrozenPrefixContext implements AgentContext {
   /** 清空冻结缓存态，使下一轮 prepare() 基于最新逻辑视图重新拍板生成干净前缀（用于上下文压缩/重置）。 */
   rebaseline(): void {
     this.frozenInstructions = null;
+    this.frozenTools = null;
     this.frozenMessages = [];
     this.lastLogicalById.clear();
   }
 
-  /** 首轮拍板：冻结系统指令与初始消息基线，并记录第 0 轮逻辑快照。 */
+  /** 首轮拍板：冻结系统指令、工具声明与初始消息基线，并记录第 0 轮逻辑快照。 */
   private captureBaseline(material: StepMaterial, snippets: readonly ContextSnippet[]): void {
     this.frozenInstructions = material.instructions;
+    this.frozenTools = material.tools;
     this.frozenMessages = [...material.messages];
     this.lastLogicalById = new Map(snippets.map((snippet) => [snippet.id, snippet]));
+  }
+
+  /** 后续轮次优先调用轻量 beginStep(step) 跳过里层全量渲染；若自定义里层未实现则回退 prepare()。 */
+  private async syncStepAndGetTools(step: number): Promise<ToolSet> {
+    if (this.logical.beginStep) {
+      this.logical.beginStep(step);
+      return this.frozenTools!;
+    }
+    const fallback = await this.logical.prepare(step);
+    return fallback.tools;
   }
 
   /**
@@ -87,10 +106,7 @@ export class FrozenPrefixContext implements AgentContext {
     // 阶段 1：先追加新封箱的 TurnSnippet，确保工具回复严格紧随对应 assistant 之后
     for (const snippet of currentSnippets) {
       if (snippet.kind !== 'turn' || this.lastLogicalById.has(snippet.id)) continue;
-      this.frozenMessages.push(...snippet.assistantMessages);
-      if (snippet.toolResults.length > 0) {
-        this.frozenMessages.push({ role: 'tool', content: [...snippet.toolResults] });
-      }
+      this.frozenMessages.push(...renderTimelineSnippet(snippet));
     }
 
     // 阶段 2：收集全部会破坏前缀的语义 diff（旧项更新/删除 + 冻结后新增的 instruction 项）
@@ -102,10 +118,8 @@ export class FrozenPrefixContext implements AgentContext {
     // 阶段 3：追加新产生的 timeline 语义块与新用户消息（天然位于队尾，无需外包 diff 标签）
     for (const snippet of currentSnippets) {
       if (this.lastLogicalById.has(snippet.id) || snippet.slot !== 'timeline') continue;
-      if (snippet.kind === 'block') {
-        this.frozenMessages.push({ role: 'user', content: formatBlockSnippet(snippet) });
-      } else if (snippet.kind === 'message') {
-        this.frozenMessages.push(...snippet.messages);
+      if (snippet.kind === 'block' || snippet.kind === 'message') {
+        this.frozenMessages.push(...renderTimelineSnippet(snippet));
       }
     }
 

@@ -267,12 +267,13 @@ test('attachFeatures detaches in LIFO order and rolls back on partial attach fai
   assert.deepEqual(events, ['rollback:f1']);
 });
 
-test('FrozenPrefixContext freezes system prefix and appends semantic diffs for instruction/block changes until rebaseline', async () => {
+test('FrozenPrefixContext freezes system prefix and appends semantic diffs for instruction/block changes until rebaseline', async (t) => {
   const bus = new InMemoryEventBus();
   const logical = new SnippetContext({
     instructions: 'Base v1.',
     tools: {},
   });
+  const prepareSpy = t.mock.method(logical, 'prepare');
   const frozen = new FrozenPrefixContext(logical);
   const detach = frozen.attach(bus);
 
@@ -393,9 +394,13 @@ test('FrozenPrefixContext freezes system prefix and appends semantic diffs for i
     false
   );
 
+  // 第 0~3 轮期间里层全量 prepare() 仅应在首轮被调过 1 次（第 1~3 轮走轻量 beginStep，零重复渲染）
+  assert.equal(prepareSpy.mock.callCount(), 1);
+
   // 调用 rebaseline() 压实重算：所有历史 diff 被合并压平，新前缀精确等于当前逻辑视图
   frozen.rebaseline();
   const mat4 = await frozen.prepare(4);
+  assert.equal(prepareSpy.mock.callCount(), 2);
   assert.match(mat4.instructions, /Style v2 updated/);
   assert.doesNotMatch(mat4.instructions, /Style v1/);
   assert.doesNotMatch(mat4.instructions, /Never leak secrets/);

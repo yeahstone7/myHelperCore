@@ -84,6 +84,8 @@ export interface StepMaterial {
 export interface AgentContext {
   /** 主动订阅事件源，开始监听领域事件并聚合维护内部 Snippet[]；返回取消订阅函数。 */
   attach(source: EventSource): Unsubscribe;
+  /** 可选：通知上下文进入第 step 轮推理态（不执行全量投影渲染，供外层缓存装饰器避免重复渲染）。 */
+  beginStep?(step: number): void;
   /** 为第 step 轮（从 0 开始）将当前 Snippet[] 投影渲染为本轮所需的系统指令、消息历史与工具声明。 */
   prepare(step: number): Promise<StepMaterial> | StepMaterial;
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于审计、调试或持久化。 */
