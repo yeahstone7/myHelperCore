@@ -7,6 +7,7 @@ import { createAgentSession } from './core/agent.ts';
 import { ConsoleStreamConsumer } from './core/consumer/console.ts';
 import type { AgentFeature, AgentRunResult, AgentSessionOptions } from './core/contract/index.ts';
 import { requestedCalls } from './core/shared/metrics.ts';
+import { createChecklistFeature, type ChecklistChangeEvent } from './features/checklist/index.ts';
 import { createJsonlLoggerFeature } from './features/logger/index.ts';
 import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
 
@@ -43,7 +44,10 @@ async function main() {
   const skillDirs = values.skills ? [resolve(values.skills)] : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
   const skills = await loadSkillsFromDirs(skillDirs);
   const logger = createJsonlLoggerFeature({ cwd });
-  const features: AgentFeature[] = [logger];
+  const checklist = createChecklistFeature({
+    onChange: printCliChecklistUpdate,
+  });
+  const features: AgentFeature[] = [logger, checklist];
   if (skills.length > 0) features.push(createSkillFeature(skills));
 
   const consumer = new ConsoleStreamConsumer();
@@ -155,6 +159,15 @@ function printRunOutputAndStats(run: AgentRunResult, consumer: ConsoleStreamCons
   console.error(
     `[myHelper] ${run.stepCount} rounds, ${requestedCalls(run)} attempts, ${run.totalToolCalls} executed, ${run.totalTokens} tokens, ${(run.wallTimeMs / 1000).toFixed(2)}s, finish=${run.finalFinishReason}`
   );
+}
+
+/** 在 CLI 模式下将任务清单进度变更简洁输出至 stderr（不污染 stdout 主输出）。 */
+function printCliChecklistUpdate(event: ChecklistChangeEvent): void {
+  const { items, counts } = event;
+  if (items.length === 0) return;
+  const active = items.find((item) => item.status === 'in_progress');
+  const activeNote = active ? ` · active: ${active.title}` : '';
+  console.error(`[myHelper checklist] ${counts.done}/${counts.total} done${activeNote}`);
 }
 
 await main();

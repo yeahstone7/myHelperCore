@@ -24,8 +24,10 @@ import type {
 } from '../core/contract/index.ts';
 import { requestedCalls } from '../core/shared/metrics.ts';
 import { OMLX_MODEL } from '../core/shared/model.ts';
+import { createChecklistFeature } from '../features/checklist/index.ts';
 import { createJsonlLoggerFeature } from '../features/logger/index.ts';
 import { createSkillFeature, loadSkillsFromDirs, type SkillSpec } from '../features/skill/index.ts';
+import { ChecklistPanel } from './checklist-panel.ts';
 import { PiTuiStreamConsumer } from './stream-consumer.ts';
 import { createEditorTheme, styles } from './theme.ts';
 import type { PiTuiAppOptions, TuiRuntimeStats } from './type/tui.ts';
@@ -50,8 +52,10 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
   const terminal = new ProcessTerminal();
   const tui = new TuiMainScreen(terminal, true);
   const transcript = new Container();
+  const checklistSlot = new Container();
   const loaderSlot = new Container();
   const statusBar = new Text('', 1, 0);
+  const checklistPanel = new ChecklistPanel({ tui, slot: checklistSlot });
   const editor = new Editor(tui, createEditorTheme(), { paddingX: 1, autocompleteMaxVisible: 8 });
   editor.setAutocompleteProvider(new CombinedAutocompleteProvider(buildSlashCommands(), cwd));
 
@@ -71,9 +75,13 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
   let unsubCompacted: Unsubscribe | null = null;
   const openSession = async () => {
     unsubCompacted?.();
+    checklistPanel.clear();
     const logger = createJsonlLoggerFeature({ cwd });
+    const checklist = createChecklistFeature({
+      onChange: ({ items, counts }) => checklistPanel.update(items, counts),
+    });
     logFilePath = logger.filePath;
-    const features: AgentFeature[] = [logger];
+    const features: AgentFeature[] = [logger, checklist];
     if (skills.length > 0) features.push(createSkillFeature(skills));
 
     const next = await sessionFactory({
@@ -94,8 +102,9 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
   };
   let session: AgentSession = await openSession();
 
-  // 组装根界面布局：历史对话流 -> 动态加载条 -> 多行输入框 -> 底部状态栏
+  // 组装根界面布局：历史对话流 -> 实时任务清单卡片 -> 动态加载条 -> 多行输入框 -> 底部状态栏
   tui.addChild(transcript);
+  tui.addChild(checklistSlot);
   tui.addChild(loaderSlot);
   tui.addChild(new Spacer(1));
   tui.addChild(editor);
@@ -129,6 +138,7 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     process.off('SIGTERM', onSignal);
     stopLoader(loaderSlot, activeLoader);
     activeLoader = null;
+    checklistPanel.dispose();
     await terminal.drainInput(150, 30);
     tui.stop();
     unsubCompacted?.();

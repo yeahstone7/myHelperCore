@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Container, stripTerminalSequences, type TUI } from '@earendil-works/pi-tui';
+import { countChecklistStatuses, type ChecklistItem } from '../src/features/checklist/index.ts';
+import { ChecklistPanel } from '../src/tui/checklist-panel.ts';
 import { PiTuiStreamConsumer } from '../src/tui/stream-consumer.ts';
 
 test('PiTuiStreamConsumer renders reasoning, run_js tool cards, and streaming Chinese Markdown', () => {
@@ -78,4 +80,50 @@ test('PiTuiStreamConsumer marks non-zero exit code tool cards as failed and supp
   assert.match(rendered, /✗ run_js/);
   assert.match(rendered, /Error: boom/);
   assert.match(rendered, /脚本执行失败。/);
+});
+
+test('ChecklistPanel renders Antigravity-style live checklist states and collapses cleanly when cleared', () => {
+  const slot = new Container();
+  let renderCalls = 0;
+  const mockTui = {
+    requestRender() {
+      renderCalls++;
+    },
+  } as unknown as TUI;
+
+  const panel = new ChecklistPanel({ tui: mockTui, slot, spinnerIntervalMs: 0 });
+
+  // 初始无任务时高度为 0
+  assert.deepEqual(slot.render(80), []);
+
+  const inFlight: ChecklistItem[] = [
+    { title: 'Update core contracts', status: 'done' },
+    { title: 'Build ChecklistPanel', status: 'in_progress' },
+    { title: 'Commit and sync', status: 'pending' },
+    { title: 'Optional cleanup', status: 'skipped' },
+    { title: 'Lint check', status: 'failed' },
+  ];
+  panel.update(inFlight, countChecklistStatuses(inFlight));
+
+  const activeText = stripTerminalSequences(slot.render(80).join('\n'));
+  assert.match(activeText, /Checklist · 1\/5/);
+  assert.match(activeText, /✓\s+Update core contracts/);
+  assert.match(activeText, /⠋\s+Build ChecklistPanel/);
+  assert.match(activeText, /○\s+Commit and sync/);
+  assert.match(activeText, /⊘\s+Optional cleanup/);
+  assert.match(activeText, /✗\s+Lint check/);
+  assert.ok(renderCalls >= 1);
+
+  // 全部完成时切换完成态标题，清空后完全隐藏
+  const allDone: ChecklistItem[] = [
+    { title: 'Update core contracts', status: 'done' },
+    { title: 'Build ChecklistPanel', status: 'done' },
+  ];
+  panel.update(allDone, countChecklistStatuses(allDone));
+  const doneText = stripTerminalSequences(slot.render(80).join('\n'));
+  assert.match(doneText, /✓ Checklist · 2\/2 done/);
+
+  panel.clear();
+  panel.dispose();
+  assert.deepEqual(slot.render(80), []);
 });

@@ -1,4 +1,4 @@
-import type { Box, Text, TUI } from '@earendil-works/pi-tui';
+import type { Box, Container, Text, TUI } from '@earendil-works/pi-tui';
 import type { AgentSession, AgentSessionOptions } from '../../core/contract/index.ts';
 import type { SkillSpec } from '../../features/skill/index.ts';
 
@@ -21,6 +21,16 @@ export interface PiTuiStreamConsumerOptions {
   transcript: { addChild(component: { render(width: number): readonly string[]; invalidate(): void }): void };
   /** 状态加载提示回调，用于实时刷新 Spinner 文案（如 Thinking / Running run_js）。 */
   onStatus?: (message: string) => void;
+}
+
+/** ChecklistPanel 实时任务清单卡片的构造参数。 */
+export interface ChecklistPanelOptions {
+  /** 顶层 TUI 实例，用于局部差异重绘与驱动进行中项动画。 */
+  tui: TUI;
+  /** 固定挂载于对话流与输入区之间的卡片容器槽位。 */
+  slot: Container;
+  /** 进行中步骤的动画帧间隔（毫秒），默认 100ms；传 0 可禁用定时器便于单测。 */
+  spinnerIntervalMs?: number;
 }
 
 /** 渲染中的单张工具调用卡片追踪项。 */
