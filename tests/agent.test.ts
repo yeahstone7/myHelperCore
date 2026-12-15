@@ -434,7 +434,7 @@ test('event, context, producer, and consumer layers compose cleanly through cont
   );
   assert.deepEqual(
     bus.getHistory().map((e) => e.type),
-    ['user.message', 'tool.completed', 'model.step.completed', 'model.step.completed', 'session.ended']
+    ['user.message', 'tool.completed', 'model.step.completed', 'model.step.completed', 'run.completed']
   );
 });
 
@@ -562,6 +562,7 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
       'tool.completed',
       'model.step.completed',
       'model.step.completed',
+      'run.completed',
       'session.ended',
     ]
   );

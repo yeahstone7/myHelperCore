@@ -28,6 +28,11 @@ export class RunJsConsumer implements StreamConsumer {
     });
   }
 
+  /** 在每轮推理开始前将全局轮次号透传给内部 ToolCallConsumer。 */
+  beginStep(step: number): void {
+    this.delegate.beginStep(step);
+  }
+
   /** 消费流式事件并转交内部 ToolCallConsumer 处理合法的 `run_js` 调用。 */
   consume(chunk: StreamChunk): Promise<void> {
     return this.delegate.consume(chunk);

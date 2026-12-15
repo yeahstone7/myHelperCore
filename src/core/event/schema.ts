@@ -100,6 +100,18 @@ export const snippetRemovedEventSchema = z.object({
   }),
 });
 
+/** `run.completed` 领域事件校验 Schema。 */
+export const runCompletedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('run.completed'),
+  payload: z.object({
+    runIndex: z.number().int().nonnegative(),
+    finishReason: z.string().min(1),
+    totalTokens: z.number().nonnegative(),
+    stepCount: z.number().int().nonnegative(),
+  }),
+});
+
 /** `session.ended` 领域事件校验 Schema。 */
 export const sessionEndedEventSchema = z.object({
   ...baseEnvelopeFields,
@@ -108,6 +120,7 @@ export const sessionEndedEventSchema = z.object({
     finishReason: z.string().min(1),
     totalTokens: z.number().nonnegative(),
     stepCount: z.number().int().nonnegative(),
+    runCount: z.number().int().nonnegative().optional(),
   }),
 });
 
@@ -118,6 +131,7 @@ export const agentEventSchema = z.discriminatedUnion('type', [
   toolCompletedEventSchema,
   snippetUpsertedEventSchema,
   snippetRemovedEventSchema,
+  runCompletedEventSchema,
   sessionEndedEventSchema,
 ]);
 

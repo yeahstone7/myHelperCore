@@ -13,7 +13,8 @@ flowchart TD
     C["src/core/contract/ 全局纯契约层 (零运行时代码)"]
     EVT["src/core/event/ 事件源层 (InMemoryEventBus + Zod Schema)"]
     CTX["src/core/context/ 原材料层 (主动订阅事件 -> 聚合 Snippet[] -> 渲染 StepMaterial)"]
-    PRD["src/core/producer/ 生产层 (AgentLoop + 单步流式推理 + 发射轮次事件)"]
+    PRD["src/core/producer/ 生产层 (单次小循环 ReAct + 发射 run.completed)"]
+    SES["src/core/session/ 会话层 (外部事件驱动的大循环 + 串行队列 + session.ended)"]
     CON["src/core/consumer/ 消费层 (展示 / 执行工具与沙箱 / 发射 tool.completed)"]
     SHR["src/core/shared/ Core 基础共享设施 (feature-host / tools / model / metrics)"]
     FEA["src/features/* 独立特性扩展 (如 skill/，仅面向 AgentFeature 编程)"]
@@ -22,6 +23,7 @@ flowchart TD
     EVT -->|import type| C
     CTX -->|import type| C
     PRD -->|import type| C
+    SES -->|import type| C
     CON -->|import type| C
     SHR -->|import type| C
     FEA -->|import type| C
@@ -29,6 +31,7 @@ flowchart TD
     ASM --> EVT
     ASM --> CTX
     ASM --> PRD
+    ASM --> SES
     ASM --> CON
     ASM --> SHR
     ASM -. 可选挂载 features .-> FEA
@@ -36,7 +39,7 @@ flowchart TD
 
 ### 依赖铁律（Dependency Inversion）
 1. **`src/core/contract/` 零向外依赖**：只引用自身文件与底层协议类型（如 `ai` 类型），**严禁** `import` 任何具体实现层，也**严禁**硬编码具体业务特性名（如 Skill）。
-2. **四层与特性模块之间严格零横向依赖**：`src/core/event/`、`src/core/context/`、`src/core/producer/`、`src/core/consumer/`、`src/features/*` 彼此互不引用，全部只面向 `src/core/contract/` 编程（消费层沙箱可单向引用 `src/core/shared/tools.ts`）。
+2. **各实现层与特性模块之间严格零横向依赖**：`src/core/event/`、`src/core/context/`、`src/core/producer/`、`src/core/session/`、`src/core/consumer/`、`src/features/*` 彼此互不引用，全部只面向 `src/core/contract/` 编程（消费层沙箱可单向引用 `src/core/shared/tools.ts`）。
 3. **跨层契约 vs 局部类型**：跨层通用契约放 `src/core/contract/`；仅属于某实现的构造配置、数据模型或内部协议放对应模块的 `type/` 子目录。
 4. **Core 零特性硬编码**：`src/core/` 只提供三个通用插座——通用语义块 `BlockSnippet`、通用片段事件 `snippet.upserted` / `snippet.removed`、`AgentFeature` 扩展契约与通用宿主挂载器 `src/core/shared/feature-host.ts`。删掉 `src/features/` 下任意特性目录，Core 仍可零改动通过编译与全部核心测试。
 5. **外层装配入口负责连线**：如 `src/core/agent.ts`、`base/agent.ts` 创建 `EventBus`，通过 `feature-host.ts` 收集特性提供的领域工具并挂载 `features`，调用 `context.attach(eventBus)`，装配消费者与生产者，并在 `finally` 中统一 `flush`、`close` 与逆序解绑。
@@ -91,7 +94,8 @@ sequenceDiagram
 | [event.ts](./event.ts) | `AgentEvent`、`EventSource`、`EventEmitter`、`EventBus` | 事件源契约：只读订阅与强类型 Schema 发射 |
 | [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet 与槽位投影渲染 |
 | [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)` 与 `getTools(emitter)` 无侵入扩展 |
-| [producer.ts](./producer.ts) | `AgentProducer` | 生产层契约：驱动多轮循环并产出结果 |
+| [producer.ts](./producer.ts) | `AgentProducer` | 生产层契约：驱动单次大循环内的小循环（ReAct Loop）并产出结果 |
+| [session.ts](./session.ts) | `AgentSession` | 会话层契约：外部事件驱动的跨轮大循环（长驻上下文、串行队列与统一关闭） |
 | [consumer.ts](./consumer.ts) | `StreamConsumer`、`StreamChunk`、`ToolExecutionRecord` | 消费层契约：流展示、工具执行与领域事件发射 |
 | [agent.ts](./agent.ts) | `RunAgentOptions`、`StepMetric`、`ToolCallMetric`、`AgentRunResult` | 跨场景统一输入配置（含 `features`）与指标产物 |
 | [tools.ts](./tools.ts) | `DomainToolSpec`、`ReadInput` / `WriteInput` / `EditInput` / `BashInput` | 外部领域工具与宿主原语的数据契约 |

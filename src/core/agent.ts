@@ -1,33 +1,34 @@
 import { CompositeStreamConsumer } from './consumer/composite.ts';
 import { RunJsConsumer } from './consumer/run-js.ts';
 import { createCodeModeContext } from './context/code-mode.ts';
-import { normalizePromptInput } from './context/snippet-context.ts';
 import type {
   AgentRunResult,
+  AgentSession,
+  AgentSessionOptions,
   RunAgentOptions,
   StreamConsumer,
-  Unsubscribe,
 } from './contract/index.ts';
 import { InMemoryEventBus } from './event/bus.ts';
 import { AiSdkAgentProducer } from './producer/agent-loop.ts';
+import { AgentSessionRuntime } from './session/agent-session.ts';
 import { attachFeatures, collectFeatureTools } from './shared/feature-host.ts';
 import { localModel, OMLX_MODEL } from './shared/model.ts';
 
 /**
- * 主函数：装配四层模块（事件源 event / 原材料 context / 消费 consumer / 生产 producer）与可插拔特性（features），
- * 启动 Code-Mode 会话并在结束或异常时统一冲刷输出、释放沙箱 Worker 并解绑全部订阅。
- * 主流程：EventBus -> collectFeatureTools -> context.attach -> attachFeatures -> emit(user.message) -> producer.produce -> cleanup。
+ * 创建长驻 Code-Mode 会话（外部事件驱动的大循环）：
+ * 装配四层模块与可插拔特性（features），持续监听 `user.message` 事件并串行触发小循环推理，
+ * 调用方可在多轮交互结束后通过 `session.close()` 统一冲刷输出、释放沙箱并解绑全部订阅。
  */
-export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
+export async function createAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 事件源层与原材料层：建立强类型 EventBus，收集扩展特性提供的领域工具并绑定上下文订阅
+  // 1. 事件源层与原材料层：建立强类型 EventBus，收集扩展特性领域工具并绑定上下文订阅
   const eventBus = options.eventBus ?? new InMemoryEventBus();
   const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
   const context = createCodeModeContext({ ...options, extraTools });
   const detachContext = context.attach(eventBus);
 
-  // 2. 消费层：组装沙箱执行消费者与可选外部展示消费者
+  // 2. 消费层与生产层：组装沙箱执行消费者、可选展示消费者与单调步进生产器
   const runJsConsumer = new RunJsConsumer({
     cwd,
     emitter: eventBus,
@@ -37,8 +38,6 @@ export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult
   const consumer: StreamConsumer = streamConsumer
     ? new CompositeStreamConsumer([streamConsumer, runJsConsumer])
     : runJsConsumer;
-
-  // 3. 生产层：挂载扩展特性后驱动多轮 AgentLoop，收尾统一冲刷、释放沙箱并解绑全部订阅
   const producer = new AiSdkAgentProducer({
     model: localModel,
     modelName: OMLX_MODEL,
@@ -46,21 +45,36 @@ export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult
     maxSteps,
     verbose,
   });
-  let detachFeatures: Unsubscribe | undefined;
 
+  // 3. 挂载扩展特性并启动大循环会话；若初始化中途异常立即回滚已建资源
   try {
-    detachFeatures = await attachFeatures(features, eventBus);
-    await eventBus.emit({
-      type: 'user.message',
-      source: 'user',
-      timestamp: Date.now(),
-      payload: { messages: normalizePromptInput(options) },
+    const detachFeatures = await attachFeatures(features, eventBus);
+    return new AgentSessionRuntime({
+      bus: eventBus,
+      context,
+      consumer,
+      producer,
+      onClose: () => {
+        detachFeatures();
+        detachContext();
+      },
     });
-    return await producer.produce(context, consumer, eventBus);
-  } finally {
-    await consumer.flush?.();
+  } catch (error) {
     await consumer.close?.();
-    detachFeatures?.();
     detachContext();
+    throw error;
+  }
+}
+
+/**
+ * 便捷入口：执行单次 Code-Mode 会话（创建长驻会话 -> 发送单条初始输入 -> 完成后自动关闭释放）。
+ * 主流程：createAgentSession -> session.send(options) -> finally session.close()。
+ */
+export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
+  const session = await createAgentSession(options);
+  try {
+    return await session.send(options);
+  } finally {
+    await session.close();
   }
 }

@@ -7,16 +7,17 @@
 ```text
 src/
 ├── core/                         # 【Core 引擎本体】对具体业务特性零感知，整目录高内聚可复用
-│   ├── agent.ts                  # Core 装配主入口 runAgent（组装四层与 features 运行）
+│   ├── agent.ts                  # Core 装配主入口 createAgentSession（大循环）与 runAgent（单次）
 │   ├── contract/                 # 【全局契约层】纯抽象接口与架构规范（零运行时代码）
-│   │   ├── README.md             # 完整架构文档、四层事件闭环时序与契约约束
+│   │   ├── README.md             # 完整架构文档、事件闭环时序与契约约束
 │   │   ├── index.ts              # 契约统一类型出口
 │   │   ├── event.ts              # 事件源契约：AgentEvent、EventSource、EventEmitter、EventBus
 │   │   ├── context.ts            # 原材料契约：AgentContext、ContextSnippet、BlockSnippet、StepMaterial
 │   │   ├── feature.ts            # 可插拔特性契约：AgentFeature（事件总线 + 领域工具双插座）
-│   │   ├── producer.ts           # 生产层契约：AgentProducer
+│   │   ├── producer.ts           # 生产层契约：AgentProducer（单次小循环）
+│   │   ├── session.ts            # 会话层契约：AgentSession（外部事件驱动的大循环）
 │   │   ├── consumer.ts           # 消费层契约：StreamConsumer、StreamChunk、ToolExecutionRecord 等
-│   │   ├── agent.ts              # 统一运行配置与标准结果契约：RunAgentOptions、AgentRunResult 等
+│   │   ├── agent.ts              # 统一运行配置与标准结果契约：AgentSessionOptions、RunAgentOptions 等
 │   │   └── tools.ts              # 外部领域工具与宿主原语契约：DomainToolSpec 等
 │   ├── event/                    # 【事件源层】强类型领域事件总线与 Zod Schema 校验
 │   │   ├── type/event.ts         # EventBus 构造配置
@@ -26,9 +27,12 @@ src/
 │   │   ├── type/context.ts       # SnippetContext 构造配置
 │   │   ├── snippet-context.ts    # SnippetContext（Instruction/Message/Turn/Block Snippet 聚合）
 │   │   └── code-mode.ts          # Code-Mode 系统提示词与 run_js Schema
-│   ├── producer/                 # 【生产层】内置 AgentLoop、单步流式推理与事件发射
+│   ├── producer/                 # 【生产层】单次 ReAct 小循环、单步流式推理与事件发射
 │   │   ├── type/producer.ts      # 具体实现的配置与内部运行态类型
-│   │   └── agent-loop.ts         # AiSdkAgentProducer（仅向内依赖 src/core/contract/）
+│   │   └── agent-loop.ts         # AiSdkAgentProducer（跨轮单调 step + 发射 run.completed）
+│   ├── session/                  # 【会话大循环层】外部事件驱动的长驻会话与串行队列调度
+│   │   ├── type/session.ts       # AgentSessionRuntime 配置与队列项类型
+│   │   └── agent-session.ts      # AgentSessionRuntime（订阅 user.message -> 串行唤醒小循环 -> close 收尾）
 │   ├── consumer/                 # 【消费层】一切由模型输出驱动的展示、执行与事件发射副作用
 │   │   ├── type/consumer.ts      # 具体消费者的局部构造配置
 │   │   ├── composite.ts          # 组合广播与 settleStep/flush/close 协调消费者
@@ -59,6 +63,7 @@ skills/                           # 【技能目录】每个子目录放 SKILL.m
 base/                             # 传统 4 工具对照组与长程 A/B 对比脚本
 tests/
 ├── event.test.ts                 # 事件 Schema 校验、EventBus 屏障、BlockSnippet 聚合与 Feature 回滚单测
+├── session.test.ts               # 外部事件驱动多轮大循环、KV Cache 复用与串行队列防并发单测
 ├── sandbox.test.ts               # 沙箱隔离、并发、超时、取消、内存/输出限制单测
 ├── skill.test.ts                 # SKILL.md 目录加载、多目录覆盖与 test 技能脚本端到端单测
 └── agent.test.ts                 # 四层契约解耦、AgentLoop、流式消费与独立 SkillFeature 端到端单测
@@ -72,6 +77,7 @@ npm install
 npm run typecheck
 npm test
 npm run agent -- --cwd=. --verbose "检查 package.json，简要概括项目依赖与脚本"
+npm run agent -- --cwd=. --verbose   # 不传任务文本即进入多轮交互式大循环（/exit 或 Ctrl+D 退出）
 ```
 
 ## 沙箱特性

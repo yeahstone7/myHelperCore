@@ -78,13 +78,27 @@ export interface SnippetRemovedEvent extends BaseAgentEvent {
   };
 }
 
-/** 整次 Agent 会话结束后的收尾语义事件。 */
+/** 单次大循环触发的生产小循环（ReAct Loop）收敛结束后的语义事件。 */
+export interface RunCompletedEvent extends BaseAgentEvent {
+  type: 'run.completed';
+  payload: {
+    /** 本场会话内的第几次大循环执行（从 0 开始）。 */
+    runIndex: number;
+    finishReason: string;
+    totalTokens: number;
+    stepCount: number;
+  };
+}
+
+/** 整场 Agent 会话关闭时的收尾语义事件。 */
 export interface SessionEndedEvent extends BaseAgentEvent {
   type: 'session.ended';
   payload: {
     finishReason: string;
     totalTokens: number;
     stepCount: number;
+    /** 整场会话累计完成的大循环执行次数。 */
+    runCount?: number;
   };
 }
 
@@ -95,6 +109,7 @@ export type AgentEvent =
   | ToolCompletedEvent
   | SnippetUpsertedEvent
   | SnippetRemovedEvent
+  | RunCompletedEvent
   | SessionEndedEvent;
 
 /** 事件监听器签名；返回 Promise 时发射端会 await 等待其处理完成，保证轮次屏障。 */

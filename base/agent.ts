@@ -2,28 +2,28 @@ import { jsonSchema, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { CompositeStreamConsumer } from '../src/core/consumer/composite.ts';
 import { ToolCallConsumer } from '../src/core/consumer/tool-call.ts';
-import { normalizePromptInput, SnippetContext } from '../src/core/context/snippet-context.ts';
+import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type {
   AgentRunResult,
+  AgentSession,
+  AgentSessionOptions,
   EventEmitter,
   RunAgentOptions,
   StreamConsumer,
   ToolCallInvocation,
   ToolExecutionOutcome,
-  Unsubscribe,
 } from '../src/core/contract/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
 import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
+import { AgentSessionRuntime } from '../src/core/session/agent-session.ts';
 import { attachFeatures, collectFeatureTools } from '../src/core/shared/feature-host.ts';
 import { localModel, OMLX_MODEL } from '../src/core/shared/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/core/shared/tools.ts';
 
 /**
- * 主函数：装配传统 4 工具对照组的事件源、SnippetContext、可插拔特性与并行工具消费端，
- * 复用同一个 AiSdkAgentProducer 运行完整多轮会话，用于公平 A/B 对比。
- * 主流程：EventBus -> collectFeatureTools -> context.attach -> attachFeatures -> emit(user.message) -> producer.produce -> cleanup。
+ * 创建传统 4 工具对照组的长驻会话（复用同一 AgentSessionRuntime 与 AiSdkAgentProducer）。
  */
-export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
+export async function createBaseSession(options: AgentSessionOptions): Promise<AgentSession> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
   // 1. 事件源层与原材料层：收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅
@@ -32,10 +32,8 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   const context = createBaseContext({ ...options, extraTools });
   const detachContext = context.attach(eventBus);
 
-  // 2. 消费层：组装并行 ToolCallConsumer（同轮多工具并发执行后按序发射 tool.completed）
+  // 2. 消费层与生产层：组装并行 ToolCallConsumer 与主线 AiSdkAgentProducer
   const consumer = createBaseConsumer(cwd, extraTools, eventBus, streamConsumer);
-
-  // 3. 生产层：复用主线 AiSdkAgentProducer 跑完整事件化 AgentLoop
   const producer = new AiSdkAgentProducer({
     model: localModel,
     modelName: OMLX_MODEL,
@@ -45,27 +43,42 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
     logPrefix: 'base step',
     initialInnerHelperCalls: { read: 0, write: 0, edit: 0, bash: 0 },
   });
-  let detachFeatures: Unsubscribe | undefined;
 
+  // 3. 挂载扩展特性并启动大循环会话；初始化异常时回滚资源
   try {
-    detachFeatures = await attachFeatures(features, eventBus);
-    await eventBus.emit({
-      type: 'user.message',
-      source: 'user',
-      timestamp: Date.now(),
-      payload: { messages: normalizePromptInput(options) },
+    const detachFeatures = await attachFeatures(features, eventBus);
+    return new AgentSessionRuntime({
+      bus: eventBus,
+      context,
+      consumer,
+      producer,
+      onClose: () => {
+        detachFeatures();
+        detachContext();
+      },
     });
-    return await producer.produce(context, consumer, eventBus);
-  } finally {
-    await consumer.flush?.();
+  } catch (error) {
     await consumer.close?.();
-    detachFeatures?.();
     detachContext();
+    throw error;
+  }
+}
+
+/**
+ * 主函数：单次运行传统 4 工具对照组会话（创建会话 -> 发送初始输入 -> 自动关闭），用于公平 A/B 对比。
+ * 主流程：createBaseSession -> session.send(options) -> finally session.close()。
+ */
+export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunResult> {
+  const session = await createBaseSession(options);
+  try {
+    return await session.send(options);
+  } finally {
+    await session.close();
   }
 }
 
 /** 构造 4 工具对照组的原材料上下文（系统提示词与 4 工具 + 领域工具 Schema）。 */
-function createBaseContext(options: RunAgentOptions): SnippetContext {
+function createBaseContext(options: AgentSessionOptions): SnippetContext {
   return new SnippetContext({
     instructions: buildBaseSystemPrompt(options),
     tools: createBaseToolSchemas(options.extraTools ?? []),
@@ -73,7 +86,7 @@ function createBaseContext(options: RunAgentOptions): SnippetContext {
 }
 
 /** 拼装 4 工具对照组的系统提示词：说明 read/write/edit/bash 及并发与验证约束。 */
-function buildBaseSystemPrompt(options: RunAgentOptions): string {
+function buildBaseSystemPrompt(options: AgentSessionOptions): string {
   const { cwd, extraInstructions } = options;
   const sections = [
     'You are a coding assistant. Help users inspect files, run commands, and modify code.',

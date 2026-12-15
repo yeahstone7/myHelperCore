@@ -19,8 +19,9 @@ export class ToolCallConsumer implements StreamConsumer {
   private readonly mode: 'sequential' | 'parallel';
   /** 并行模式下本轮尚未按触发顺序发射 tool.completed 的执行任务列表。 */
   private pending: Array<Promise<ToolExecutionRecord>> = [];
-  /** 通过 start-step 追踪的当前轮次编号（从 0 开始）。 */
+  /** 当前推理轮次编号（从 0 开始，优先由 beginStep 显式同步，兼容独立使用时的 start-step 自增）。 */
   private currentStep = -1;
+  private explicitStepSynced = false;
 
   /** 初始化工具调用消费者，绑定执行处理器、事件发射端、可选下游观察者与串/并行模式。 */
   constructor(options: ToolCallConsumerOptions) {
@@ -30,10 +31,17 @@ export class ToolCallConsumer implements StreamConsumer {
     this.mode = options.mode ?? 'sequential';
   }
 
+  /** 在每轮推理开始前显式同步生产层分配的全局轮次号，避免异常中断导致轮次号漂移。 */
+  beginStep(step: number): void {
+    this.currentStep = step;
+    this.explicitStepSynced = true;
+  }
+
   /** 消费流式事件：追踪轮次边界并执行合法客户端工具调用；串行模式立即发射 tool.completed。 */
   async consume(chunk: StreamChunk): Promise<void> {
     if (chunk.type === 'start-step') {
-      this.currentStep++;
+      if (!this.explicitStepSynced) this.currentStep++;
+      this.explicitStepSynced = false;
       return;
     }
     if (chunk.type !== 'tool-call' || chunk.invalid || chunk.providerExecuted) return;

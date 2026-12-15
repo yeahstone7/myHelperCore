@@ -32,6 +32,7 @@ export class ConsoleStreamConsumer implements StreamConsumer {
   consume(chunk: StreamChunk): void {
     switch (chunk.type) {
       case 'start':
+        this.emittedText = false;
         this.writeLine('[stream] start');
         break;
       case 'start-step': {

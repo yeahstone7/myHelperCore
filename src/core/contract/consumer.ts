@@ -45,6 +45,8 @@ export interface ToolExecutionRecord {
  * 执行型消费者在工具完成后直接向事件源发射 `tool.completed` 等强类型领域事件，不再向外暴露倒拉后门。
  */
 export interface StreamConsumer {
+  /** 可选：在每轮推理开始前同步全局轮次号（从 0 开始），确保跨多次大循环编号严格一致。 */
+  beginStep?(step: number): void | PromiseLike<void>;
   /** 消费单条流式事件；返回 Promise 时生产线会等待本次消费完成后再推送下一条。 */
   consume(chunk: StreamChunk): void | PromiseLike<void>;
   /** 可选：单步流结束后等待本步并行工具全部落定并按序发完领域事件，保证轮次屏障。 */

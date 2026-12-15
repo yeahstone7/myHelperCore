@@ -24,6 +24,10 @@ export class AiSdkAgentProducer implements AgentProducer {
   private readonly logPrefix: string;
   /** 每次生产启动时用于拷贝初始化的底层原语计数键模板。 */
   private readonly initialInnerHelperCalls: Record<string, number>;
+  /** 跨多次大循环单调递增的全局推理轮次编号（确保 TurnSnippet.id 与消费端轮次严格唯一且一致）。 */
+  private nextStep = 0;
+  /** 本生产器实例累计启动的大循环运行次数（从 0 开始）。 */
+  private nextRunIndex = 0;
 
   /** 初始化生产线配置，绑定底层语言模型、最大轮次与日志选项。 */
   constructor(options: AgentProducerOptions) {
@@ -44,14 +48,15 @@ export class AiSdkAgentProducer implements AgentProducer {
   }
 
   /**
-   * 公开主入口：驱动完整多轮事件化生产循环，并在收敛或触顶后发射 session.ended 返回汇总指标。
-   * 主流程：subscribe(tool.completed) -> loop(prepare -> runSingleStep -> settleStep -> emit step.completed -> recordStep) -> emit(session.ended)。
+   * 公开主入口：驱动单次大循环内的多轮事件化生产小循环（ReAct Loop），收敛或触顶后发射 run.completed 返回汇总指标。
+   * 主流程：subscribe(tool.completed) -> loop(beginStep -> prepare -> runSingleStep -> settleStep -> emit step.completed -> recordStep) -> emit(run.completed)。
    */
   async produce(
     context: AgentContext,
     consumer: StreamConsumer,
     eventBus: EventBus
   ): Promise<AgentRunResult> {
+    const runIndex = this.nextRunIndex++;
     const state = this.createState();
     const stepToolMsMap = new Map<number, number>();
     let finalFinishReason = 'other';
@@ -64,10 +69,12 @@ export class AiSdkAgentProducer implements AgentProducer {
     });
 
     try {
-      for (let step = 0; step < this.maxSteps; step++) {
+      for (let round = 0; round < this.maxSteps; round++) {
+        const step = this.nextStep++;
         const stepStartMs = performance.now();
 
-        // 1. 向原材料层领料并驱动单步流式模型推理，高频流分片直推消费层
+        // 1. 同步全局轮次号、向原材料层领料并驱动单步流式模型推理，高频流分片直推消费层
+        await consumer.beginStep?.(step);
         const material = await context.prepare(step);
         const output = await this.runSingleStep(material, consumer);
 
@@ -88,7 +95,7 @@ export class AiSdkAgentProducer implements AgentProducer {
           },
         });
 
-        // 3. 记录本步指标；若模型本步未尝试任何工具调用则自然收敛结束循环
+        // 3. 记录本步指标；若模型本步未尝试任何工具调用则自然收敛结束小循环
         const toolExecMs = stepToolMsMap.get(step) ?? 0;
         this.recordStep(step, stepStartMs, toolExecMs, output, state);
         finalFinishReason = output.finishReason;
@@ -99,10 +106,11 @@ export class AiSdkAgentProducer implements AgentProducer {
 
       const result = this.buildResult(state, finalFinishReason, finalText);
       await eventBus.emit({
-        type: 'session.ended',
+        type: 'run.completed',
         source: 'producer',
         timestamp: Date.now(),
         payload: {
+          runIndex,
           finishReason: result.finalFinishReason,
           totalTokens: result.totalTokens,
           stepCount: result.stepCount,

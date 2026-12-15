@@ -4,10 +4,10 @@ import type { EventBus } from './event.ts';
 import type { AgentFeature } from './feature.ts';
 import type { DomainToolSpec } from './tools.ts';
 
-/** 不同场景 Agent 共享的顶层运行配置契约。 */
-export type RunAgentOptions = AgentPromptInput & {
+/** 长驻会话（大循环）的配置契约：不含单次提示词，会话启动后由外部事件驱动运行。 */
+export interface AgentSessionOptions {
   cwd: string;
-  /** 允许的最大 LLM 推理轮次，默认 40。 */
+  /** 单次大循环内允许的最大 LLM 推理轮次，默认 40。 */
   maxSteps?: number;
   /** 是否在每轮结束后向 stderr 打印耗时与 Token 进度日志。 */
   verbose?: boolean;
@@ -23,7 +23,10 @@ export type RunAgentOptions = AgentPromptInput & {
   streamConsumer?: StreamConsumer;
   /** 可选：外部注入的事件总线，便于调用方提前订阅领域事件或采集事件历史。 */
   eventBus?: EventBus;
-};
+}
+
+/** 单次运行 Agent（创建会话 -> 发送一条输入 -> 关闭会话）的顶层配置契约。 */
+export type RunAgentOptions = AgentPromptInput & AgentSessionOptions;
 
 /** 单次顶层工具调用的执行指标记录。 */
 export interface ToolCallMetric {

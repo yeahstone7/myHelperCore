@@ -92,16 +92,22 @@ export class SnippetContext implements AgentContext {
     return renderSnippets(this.snippets).messages;
   }
 
-  /** 处理 user.message 事件：拷贝消息数组并封装为 MessageSnippet 追加到时间线。 */
+  /** 处理 user.message 事件：拷贝消息数组封装为 MessageSnippet，若正处步内则暂存待本步封箱后追加。 */
   private onUserMessage(event: UserMessageEvent): void {
-    this.snippets.push({
+    const snippet: ContextSnippet = {
       id: `message:${++this.messageSeq}`,
       kind: 'message',
       slot: 'timeline',
       messages: [...event.payload.messages],
       createdAt: event.timestamp,
       source: event.source,
-    });
+    };
+
+    if (this.inFlightStep !== null) {
+      replaceById(this.pendingAfterTurn, snippet);
+      return;
+    }
+    this.snippets.push(snippet);
   }
 
   /** 处理 tool.completed 事件：按轮次暂存工具结果分片，等待同轮模型回复到达后原子封箱。 */

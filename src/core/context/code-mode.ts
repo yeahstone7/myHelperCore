@@ -1,10 +1,10 @@
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
-import type { RunAgentOptions } from '../contract/agent.ts';
+import type { AgentSessionOptions } from '../contract/agent.ts';
 import { SnippetContext } from './snippet-context.ts';
 
 /** 构造 Code-Mode（单工具 `run_js`）模式所需的事件驱动 SnippetContext。 */
-export function createCodeModeContext(options: RunAgentOptions): SnippetContext {
+export function createCodeModeContext(options: AgentSessionOptions): SnippetContext {
   return new SnippetContext({
     instructions: buildCodeModeSystemPrompt(options),
     tools: createRunJsToolSchema(),
@@ -23,7 +23,7 @@ function createRunJsToolSchema(): ToolSet {
 }
 
 /** 拼装 Code-Mode 系统提示词：声明唯一工具 run_js、沙箱内全局接口、调度与质量规则及可选领域工具。 */
-function buildCodeModeSystemPrompt(options: RunAgentOptions): string {
+function buildCodeModeSystemPrompt(options: AgentSessionOptions): string {
   const { cwd, extraTools = [], deferDomainSchemas, extraInstructions } = options;
 
   const sections = [

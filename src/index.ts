@@ -1,20 +1,23 @@
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { runAgent } from './core/agent.ts';
+import { createAgentSession } from './core/agent.ts';
 import { ConsoleStreamConsumer } from './core/consumer/console.ts';
+import type { AgentRunResult, AgentSessionOptions } from './core/contract/index.ts';
 import { requestedCalls } from './core/shared/metrics.ts';
 import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
 
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
 
 /**
- * CLI 主入口：解析命令行参数、校验工作区、自动加载 skills 目录下的技能，
- * 执行单次 Agent 会话并输出正文（stdout）与统计摘要（stderr）。
+ * CLI 主入口：解析命令行参数、校验工作区并自动加载 skills/；
+ * 传入任务文本时执行单次大循环后退出，未传任务文本时启动长驻 AgentSession 交互式大循环。
+ * 主流程：parseArgs -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop -> session.close()。
  */
 async function main() {
-  // 解析命令行选项（--cwd / --skills / --verbose / -h）与位置任务文本
+  // 解析命令行选项（--cwd / --skills / --verbose / -h）与可选任务文本
   const { values, positionals } = parseArgs({
     options: {
       cwd: { type: 'string', default: '.' },
@@ -25,37 +28,103 @@ async function main() {
     allowPositionals: true,
   });
 
-  // 帮助模式或缺少任务参数时打印用法，非主动求助则置失败退出码
-  if (values.help || !positionals.length) {
-    console.log('npm run agent -- [--cwd=DIR] [--skills=DIR] [--verbose] "your task"');
+  if (values.help) {
+    console.log('npm run agent -- [--cwd=DIR] [--skills=DIR] [--verbose] ["your task"]');
+    console.log('Omit the task to start an interactive multi-turn session (type /exit or Ctrl+D to quit).');
     console.log('Runs local file tools and shell commands with your permissions. Use a trusted workspace.');
-    if (!values.help) process.exitCode = 1;
     return;
   }
 
-  // 归一化工作区路径、校验目录存在并自动加载内置及工作区 skills/ 目录
+  // 归一化工作区路径、校验目录存在并加载内置与工作区 skills/ 目录
   const cwd = resolve(values.cwd);
   if (!(await stat(cwd)).isDirectory()) throw new Error('Expected a workspace directory');
 
   const skillDirs = values.skills ? [resolve(values.skills)] : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
   const skills = await loadSkillsFromDirs(skillDirs);
-
-  // 执行流式会话：由 ConsoleStreamConsumer 实时输出全部事件（正文走 stdout，其余走 stderr），最后补打统计摘要
   const consumer = new ConsoleStreamConsumer();
-  const run = await runAgent({
+  const sessionOptions: AgentSessionOptions = {
     cwd,
-    prompt: positionals.join(' '),
     verbose: values.verbose,
     streamConsumer: consumer,
     ...(skills.length > 0 ? { features: [createSkillFeature(skills)] } : {}),
-  });
+  };
+
+  if (positionals.length > 0) {
+    await runOneShot(sessionOptions, consumer, positionals.join(' '));
+  } else {
+    await runInteractiveLoop(
+      sessionOptions,
+      consumer,
+      skills.map((s) => s.name)
+    );
+  }
+}
+
+/** 单次模式：创建会话、发送一条外部 user.message 触发一轮大循环并在完成后自动关闭。 */
+async function runOneShot(
+  options: AgentSessionOptions,
+  consumer: ConsoleStreamConsumer,
+  prompt: string
+): Promise<void> {
+  const session = await createAgentSession(options);
+  try {
+    const run = await session.send({ prompt });
+    printRunOutputAndStats(run, consumer);
+    if (run.finalFinishReason !== 'stop') process.exitCode = 1;
+  } finally {
+    await session.close();
+  }
+}
+
+/** 交互式大循环模式：长驻 AgentSession 监听终端输入，每回车一次发射一条 user.message 驱动一轮推理。 */
+async function runInteractiveLoop(
+  options: AgentSessionOptions,
+  consumer: ConsoleStreamConsumer,
+  skillNames: string[]
+): Promise<void> {
+  const session = await createAgentSession(options);
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const skillsLabel = skillNames.length > 0 ? skillNames.join(', ') : 'none';
+  console.error(
+    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}]). Type /exit or Ctrl+D to quit.`
+  );
+
+  try {
+    while (true) {
+      let line: string;
+      try {
+        line = await rl.question('\n> ');
+      } catch {
+        break;
+      }
+
+      const prompt = line.trim();
+      if (!prompt) continue;
+      if (prompt === '/exit' || prompt === '/quit') break;
+
+      // 单轮大循环异常不击垮整场会话，汇报错误后继续等待下一条外部输入
+      try {
+        const run = await session.send({ prompt });
+        printRunOutputAndStats(run, consumer);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[myHelper error] ${message}`);
+      }
+    }
+  } finally {
+    rl.close();
+    await session.close();
+  }
+}
+
+/** 补打未被流式输出的最终正文（走 stdout），并将本轮大循环统计摘要写入 stderr。 */
+function printRunOutputAndStats(run: AgentRunResult, consumer: ConsoleStreamConsumer): void {
   if (!consumer.hasTextOutput && run.finalText) {
     console.log(run.finalText);
   }
   console.error(
     `[myHelper] ${run.stepCount} rounds, ${requestedCalls(run)} attempts, ${run.totalToolCalls} executed, ${run.totalTokens} tokens, ${(run.wallTimeMs / 1000).toFixed(2)}s, finish=${run.finalFinishReason}`
   );
-  if (run.finalFinishReason !== 'stop') process.exitCode = 1;
 }
 
 await main();

@@ -12,6 +12,13 @@ export class CompositeStreamConsumer implements StreamConsumer {
     this.consumers = consumers;
   }
 
+  /** 在每轮推理开始前将全局轮次号依次同步给所有已注册的消费者。 */
+  async beginStep(step: number): Promise<void> {
+    for (const consumer of this.consumers) {
+      await consumer.beginStep?.(step);
+    }
+  }
+
   /** 将单条流式事件依次分发给所有已注册的消费者。 */
   async consume(chunk: StreamChunk): Promise<void> {
     for (const consumer of this.consumers) {
