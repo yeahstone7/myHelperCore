@@ -1,0 +1,327 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  Box,
+  CombinedAutocompleteProvider,
+  Container,
+  Editor,
+  Key,
+  Loader,
+  matchesKey,
+  ProcessTerminal,
+  Spacer,
+  Text,
+  TuiMainScreen,
+  type SlashCommand,
+} from '@earendil-works/pi-tui';
+import { createAgentSession } from '../core/agent.ts';
+import type { AgentFeature, AgentRunResult, AgentSession } from '../core/contract/index.ts';
+import { requestedCalls } from '../core/shared/metrics.ts';
+import { OMLX_MODEL } from '../core/shared/model.ts';
+import { createJsonlLoggerFeature } from '../features/logger/index.ts';
+import { createSkillFeature, loadSkillsFromDirs, type SkillSpec } from '../features/skill/index.ts';
+import { PiTuiStreamConsumer } from './stream-consumer.ts';
+import { createEditorTheme, styles } from './theme.ts';
+import type { PiTuiAppOptions, TuiRuntimeStats } from './type/tui.ts';
+
+const REPO_SKILLS_DIR = fileURLToPath(new URL('../../skills', import.meta.url));
+
+/**
+ * 启动基于 `@earendil-works/pi-tui` 的原生交互式终端界面：
+ * - 主屏差异渲染 + 原生滚回 + 硬件光标跟随（macOS 中文 IME 选词流畅无乱码）；
+ * - 内置多行输入、`@` 模糊选文件、`/` 斜杠命令（`/help` `/skills` `/clear` `/exit`）；
+ * - 直接驱动长驻 `AgentSession` 大循环，退出时自动关闭沙箱与解绑订阅。
+ */
+export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
+  const cwd = path.resolve(options.cwd);
+  const skillDirs = options.skillsDir
+    ? [path.resolve(options.skillsDir)]
+    : [REPO_SKILLS_DIR, path.resolve(cwd, 'skills')];
+  const skills = await loadSkillsFromDirs(skillDirs);
+  const sessionFactory = options.createSession ?? createAgentSession;
+
+  // 1. 初始化终端与主屏 TUI（开启硬件光标以原生适配 CJK 输入法候选框位置）
+  const terminal = new ProcessTerminal();
+  const tui = new TuiMainScreen(terminal, true);
+  const transcript = new Container();
+  const loaderSlot = new Container();
+  const statusBar = new Text('', 1, 0);
+  const editor = new Editor(tui, createEditorTheme(), { paddingX: 1, autocompleteMaxVisible: 8 });
+  editor.setAutocompleteProvider(new CombinedAutocompleteProvider(buildSlashCommands(), cwd));
+
+  const stats: TuiRuntimeStats = { turns: 0, totalTokens: 0, skills };
+  let activeLoader: Loader | null = null;
+  let busy = false;
+  let exiting = false;
+
+  const streamConsumer = new PiTuiStreamConsumer({
+    tui,
+    transcript,
+    onStatus: (message) => activeLoader?.setMessage(message),
+  });
+
+  // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear 时重建全新会话与日志）
+  let logFilePath = '';
+  const openSession = async () => {
+    const logger = createJsonlLoggerFeature({ cwd });
+    logFilePath = logger.filePath;
+    const features: AgentFeature[] = [logger];
+    if (skills.length > 0) features.push(createSkillFeature(skills));
+
+    return sessionFactory({
+      cwd,
+      maxSteps: options.maxSteps,
+      streamConsumer,
+      features,
+    });
+  };
+  let session: AgentSession = await openSession();
+
+  // 组装根界面布局：历史对话流 -> 动态加载条 -> 多行输入框 -> 底部状态栏
+  tui.addChild(transcript);
+  tui.addChild(loaderSlot);
+  tui.addChild(new Spacer(1));
+  tui.addChild(editor);
+  tui.addChild(statusBar);
+
+  const renderHeader = () => {
+    transcript.addChild(buildBannerBox(cwd, skills, logFilePath));
+  };
+  const updateStatusBar = () => {
+    statusBar.setText(formatStatusBar(cwd, stats));
+    tui.requestRender();
+  };
+
+  renderHeader();
+  updateStatusBar();
+
+  // 2. 绑定退出 Promise，处理 Ctrl+C / 空编辑器 Ctrl+D / /exit 的优雅收尾
+  let resolveExit!: () => void;
+  const exitPromise = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const onSignal = () => {
+    void shutdown();
+  };
+
+  const shutdown = async () => {
+    if (exiting) return;
+    exiting = true;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    stopLoader(loaderSlot, activeLoader);
+    activeLoader = null;
+    await terminal.drainInput(150, 30);
+    tui.stop();
+    await session.close();
+    resolveExit();
+  };
+
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  tui.addInputListener((data) => {
+    if (matchesKey(data, Key.ctrl('c'))) {
+      void shutdown();
+      return { consume: true };
+    }
+    if (matchesKey(data, Key.ctrl('d')) && editor.getText().trim() === '') {
+      void shutdown();
+      return { consume: true };
+    }
+    return undefined;
+  });
+
+  // 3. 绑定编辑器提交：分发本地斜杠命令或向 AgentSession 发射外部 user.message 触发大循环
+  editor.onSubmit = (rawText) => {
+    const prompt = rawText.trim();
+    if (!prompt || busy || exiting) return;
+
+    editor.addToHistory(prompt);
+    editor.setText('');
+
+    if (prompt.startsWith('/')) {
+      void handleSlashCommand(prompt);
+      return;
+    }
+
+    void runTurn(prompt);
+  };
+
+  /** 处理内置斜杠命令（/exit /clear /skills /help），未识别命令仍透传给模型。 */
+  async function handleSlashCommand(command: string): Promise<void> {
+    const cmd = command.split(/\s+/)[0]?.toLowerCase();
+
+    if (cmd === '/exit' || cmd === '/quit') {
+      await shutdown();
+      return;
+    }
+
+    if (cmd === '/help') {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(formatHelpText(), 1, 0));
+      tui.requestRender();
+      return;
+    }
+
+    if (cmd === '/skills') {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(formatSkillsText(skills), 1, 0));
+      tui.requestRender();
+      return;
+    }
+
+    if (cmd === '/log') {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(`${styles.boldCyan('Session log')}: ${logFilePath}`, 1, 0));
+      tui.requestRender();
+      return;
+    }
+
+    if (cmd === '/clear') {
+      busy = true;
+      editor.disableSubmit = true;
+      try {
+        await session.close();
+        transcript.clear();
+        stats.turns = 0;
+        stats.totalTokens = 0;
+        session = await openSession();
+        renderHeader();
+        updateStatusBar();
+      } finally {
+        busy = false;
+        editor.disableSubmit = false;
+      }
+      return;
+    }
+
+    await runTurn(command);
+  }
+
+  /** 将用户输入渲染进历史流并触发一轮 AgentSession 大循环，完成后打印耗时与 Token 摘要。 */
+  async function runTurn(prompt: string): Promise<void> {
+    busy = true;
+    editor.disableSubmit = true;
+    streamConsumer.resetTurn();
+
+    transcript.addChild(new Spacer(1));
+    transcript.addChild(buildUserBox(prompt));
+
+    activeLoader = new Loader(tui, styles.cyan, styles.gray, 'Thinking...');
+    loaderSlot.addChild(new Spacer(1));
+    loaderSlot.addChild(activeLoader);
+    activeLoader.start();
+    tui.requestRender();
+
+    try {
+      const run = await session.send({ prompt });
+      streamConsumer.renderFallbackText(run.finalText);
+      stats.turns += 1;
+      stats.totalTokens += run.totalTokens;
+
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(formatTurnFooter(run), 1, 0));
+      updateStatusBar();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(styles.boldRed(`✗ Error: ${message}`), 1, 0));
+      tui.requestRender();
+    } finally {
+      stopLoader(loaderSlot, activeLoader);
+      activeLoader = null;
+      busy = false;
+      editor.disableSubmit = false;
+      tui.requestRender();
+    }
+  }
+
+  terminal.setTitle(`myHelperCore — ${path.basename(cwd)}`);
+  tui.setFocus(editor);
+  tui.start();
+  await exitPromise;
+}
+
+/** 构造顶部会话欢迎横幅卡片。 */
+function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: string): Box {
+  const box = new Box(1, 0, styles.cardBg);
+  const skillLabel = skills.length > 0 ? skills.map((s) => s.name).join(', ') : 'none';
+  const displayLog = path.relative(cwd, logFilePath) || logFilePath;
+  const lines = [
+    `${styles.boldCyan('myHelperCore')} ${styles.gray('·')} ${styles.bold(OMLX_MODEL)}`,
+    styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),
+    styles.gray(`log: ${displayLog}`),
+    styles.gray('Enter send · Shift+Enter newline · @ files · /help /skills /log /clear /exit · Ctrl+C quit'),
+  ];
+  box.addChild(new Text(lines.join('\n'), 0, 0));
+  return box;
+}
+
+/** 构造单条用户输入消息卡片。 */
+function buildUserBox(prompt: string): Box {
+  const box = new Box(1, 0, styles.userBg);
+  box.addChild(new Text(`${styles.boldCyan('›')} ${prompt}`, 0, 0));
+  return box;
+}
+
+/** 构造底部单行状态栏文本。 */
+function formatStatusBar(cwd: string, stats: TuiRuntimeStats): string {
+  const dirName = path.basename(cwd) || cwd;
+  return styles.gray(
+    `myHelperCore · ${OMLX_MODEL} · ${dirName} · turns:${stats.turns} · tokens:${stats.totalTokens.toLocaleString()} · @ files · / commands`
+  );
+}
+
+/** 构造每轮大循环完成后的精简指标注脚。 */
+function formatTurnFooter(run: AgentRunResult): string {
+  const sec = (run.wallTimeMs / 1000).toFixed(2);
+  return styles.gray(
+    `─ ${run.stepCount} rounds · ${requestedCalls(run)} attempts · ${run.totalToolCalls} executed · ${run.totalTokens} tokens (cache ${run.cacheReadTokens}) · ${sec}s · ${run.finalFinishReason}`
+  );
+}
+
+/** 停止并移除当前活跃的加载动画组件。 */
+function stopLoader(loaderSlot: Container, loader: Loader | null): void {
+  loader?.stop();
+  loaderSlot.clear();
+}
+
+/** 定义输入框 `/` 触发的内置斜杠命令补全清单。 */
+function buildSlashCommands(): SlashCommand[] {
+  return [
+    { name: 'help', description: 'Show keyboard shortcuts and slash commands' },
+    { name: 'skills', description: 'List loaded skills from skills/ directories' },
+    { name: 'log', description: 'Show current session JSONL log file path' },
+    { name: 'clear', description: 'Clear transcript and start a fresh AgentSession' },
+    { name: 'exit', description: 'Close session and quit TUI' },
+  ];
+}
+
+/** 格式化 `/help` 帮助说明文本。 */
+function formatHelpText(): string {
+  return [
+    styles.boldCyan('Shortcuts & Commands'),
+    `${styles.cyan('Enter')}           Send message`,
+    `${styles.cyan('Shift+Enter')}     Insert newline`,
+    `${styles.cyan('@<query>')}        Fuzzy file picker in workspace`,
+    `${styles.cyan('/skills')}         List loaded skills`,
+    `${styles.cyan('/log')}            Show JSONL session log path`,
+    `${styles.cyan('/clear')}          Clear history and reset session`,
+    `${styles.cyan('/exit / Ctrl+C')}  Close sandbox and quit`,
+  ].join('\n');
+}
+
+/** 格式化 `/skills` 已加载技能清单文本。 */
+function formatSkillsText(skills: readonly SkillSpec[]): string {
+  if (skills.length === 0) {
+    return styles.gray('No skills loaded. Add skills/<name>/SKILL.md to register a skill.');
+  }
+  const lines = [styles.boldCyan(`Loaded skills (${skills.length})`)];
+  for (const skill of skills) {
+    const mode = skill.alwaysActive ? styles.green('[always]') : styles.gray('[on-demand]');
+    lines.push(`- ${styles.bold(skill.name)} ${mode}: ${skill.description}`);
+  }
+  return lines.join('\n');
+}

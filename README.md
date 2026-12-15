@@ -51,12 +51,21 @@ src/
 │       ├── model.ts              # OpenAI-compatible / oMLX 模型接入（读取 .env）
 │       └── metrics.ts            # 跨文件共享的运行指标辅助函数
 ├── features/                     # 【可插拔特性扩展层】全部仅面向 src/core/contract/ 编程
+│   ├── logger/                   # JSONL 会话日志特性（实时落盘全量事件流到 .myhelper/logs/*.jsonl）
+│   │   ├── type/logger.ts        # JsonlLoggerOptions 与 JsonlLoggerFeature 类型
+│   │   └── index.ts              # createJsonlLoggerFeature
 │   └── skill/                    # 技能扩展特性（可整目录插拔）
 │       ├── type/skill.ts         # SkillSpec 与 ParsedSkillDocument 类型
 │       ├── loader.ts             # skills/<name>/SKILL.md 目录自动扫描与 frontmatter 解析
 │       └── index.ts              # createSkillFeature（预装/目录注入 + skill__activate/deactivate）
-└── index.ts                      # 【应用外壳】CLI 入口（自动加载 skills/ 并挂载 SkillFeature）
-skills/                           # 【技能目录】每个子目录放 SKILL.md 与可选附带脚本，CLI 启动自动发现
+├── tui/                          # 【pi-tui 交互外壳】基于 @earendil-works/pi-tui 的原生终端界面
+│   ├── type/tui.ts               # TUI 配置、卡片状态与统计类型
+│   ├── theme.ts                  # ANSI 配色与 Markdown / Editor / SelectList 主题
+│   ├── stream-consumer.ts        # PiTuiStreamConsumer（思考流、run_js 工具卡片与流式 Markdown）
+│   └── app.ts                    # startPiTuiApp（主屏差异渲染、@ 选文件、斜杠命令与 AgentSession 大循环）
+├── tui.ts                        # 【TUI 入口】`npm run tui` 启动入口
+└── index.ts                      # 【CLI 外壳】终端单次与纯文本交互式大循环入口（自动加载 skills/）
+skills/                           # 【技能目录】每个子目录放 SKILL.md 与可选附带脚本，CLI/TUI 自动发现
 └── test/
     ├── SKILL.md                  # test 技能定义（YAML frontmatter + 执行说明）
     └── test.ts                   # 打印 Hello World 的示例 TypeScript 脚本
@@ -66,6 +75,8 @@ tests/
 ├── session.test.ts               # 外部事件驱动多轮大循环、KV Cache 复用与串行队列防并发单测
 ├── sandbox.test.ts               # 沙箱隔离、并发、超时、取消、内存/输出限制单测
 ├── skill.test.ts                 # SKILL.md 目录加载、多目录覆盖与 test 技能脚本端到端单测
+├── logger.test.ts                # JSONL 事件日志特性落盘完整性与顺序一致性单测
+├── tui.test.ts                   # pi-tui 思考流、工具卡片与中文流式 Markdown 渲染单测
 └── agent.test.ts                 # 四层契约解耦、AgentLoop、流式消费与独立 SkillFeature 端到端单测
 ```
 
@@ -76,8 +87,9 @@ cp .env.example .env      # 按需填写 OMLX_BASE_URL / OMLX_API_KEY / OMLX_MOD
 npm install
 npm run typecheck
 npm test
+npm run tui                          # 启动内置 pi-tui 交互界面（流式 Markdown / @ 选文件 / 中文输入原生友好）
 npm run agent -- --cwd=. --verbose "检查 package.json，简要概括项目依赖与脚本"
-npm run agent -- --cwd=. --verbose   # 不传任务文本即进入多轮交互式大循环（/exit 或 Ctrl+D 退出）
+npm run agent -- --cwd=. --verbose   # 不传任务文本即进入纯文本多轮交互式大循环（/exit 或 Ctrl+D 退出）
 ```
 
 ## 沙箱特性

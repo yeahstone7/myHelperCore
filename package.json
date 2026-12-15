@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "agent": "node src/index.ts",
+    "tui": "node src/tui.ts",
     "compare": "node base/compare.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "latest",
+    "@earendil-works/pi-tui": "^1.10.0",
     "ai": "latest",
     "dotenv": "latest",
     "quickjs-emscripten": "^0.32.0",

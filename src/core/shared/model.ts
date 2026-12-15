@@ -1,7 +1,11 @@
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 
+// 优先读取环境变量与当前工作区 .env，未设置时兜底读取 myHelperCore 仓库根目录的 .env（方便 Toad 跨项目拉起）
+const REPO_ENV_PATH = fileURLToPath(new URL('../../../.env', import.meta.url));
 dotenv.config({ quiet: true });
+dotenv.config({ path: REPO_ENV_PATH, quiet: true });
 
 // 模型服务配置：优先读取 .env / 环境变量，未设置时回退到本地 oMLX 默认值
 export const OMLX_BASE_URL =

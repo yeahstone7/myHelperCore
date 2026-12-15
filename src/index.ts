@@ -5,8 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAgentSession } from './core/agent.ts';
 import { ConsoleStreamConsumer } from './core/consumer/console.ts';
-import type { AgentRunResult, AgentSessionOptions } from './core/contract/index.ts';
+import type { AgentFeature, AgentRunResult, AgentSessionOptions } from './core/contract/index.ts';
 import { requestedCalls } from './core/shared/metrics.ts';
+import { createJsonlLoggerFeature } from './features/logger/index.ts';
 import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
 
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
@@ -41,21 +42,26 @@ async function main() {
 
   const skillDirs = values.skills ? [resolve(values.skills)] : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
   const skills = await loadSkillsFromDirs(skillDirs);
+  const logger = createJsonlLoggerFeature({ cwd });
+  const features: AgentFeature[] = [logger];
+  if (skills.length > 0) features.push(createSkillFeature(skills));
+
   const consumer = new ConsoleStreamConsumer();
   const sessionOptions: AgentSessionOptions = {
     cwd,
     verbose: values.verbose,
     streamConsumer: consumer,
-    ...(skills.length > 0 ? { features: [createSkillFeature(skills)] } : {}),
+    features,
   };
 
   if (positionals.length > 0) {
-    await runOneShot(sessionOptions, consumer, positionals.join(' '));
+    await runOneShot(sessionOptions, consumer, positionals.join(' '), logger.filePath);
   } else {
     await runInteractiveLoop(
       sessionOptions,
       consumer,
-      skills.map((s) => s.name)
+      skills.map((s) => s.name),
+      logger.filePath
     );
   }
 }
@@ -64,12 +70,14 @@ async function main() {
 async function runOneShot(
   options: AgentSessionOptions,
   consumer: ConsoleStreamConsumer,
-  prompt: string
+  prompt: string,
+  logFilePath: string
 ): Promise<void> {
   const session = await createAgentSession(options);
   try {
     const run = await session.send({ prompt });
     printRunOutputAndStats(run, consumer);
+    console.error(`[myHelper] log: ${logFilePath}`);
     if (run.finalFinishReason !== 'stop') process.exitCode = 1;
   } finally {
     await session.close();
@@ -80,13 +88,14 @@ async function runOneShot(
 async function runInteractiveLoop(
   options: AgentSessionOptions,
   consumer: ConsoleStreamConsumer,
-  skillNames: string[]
+  skillNames: string[],
+  logFilePath: string
 ): Promise<void> {
   const session = await createAgentSession(options);
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   const skillsLabel = skillNames.length > 0 ? skillNames.join(', ') : 'none';
   console.error(
-    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}]). Type /exit or Ctrl+D to quit.`
+    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}], log=${logFilePath}). Type /exit or Ctrl+D to quit.`
   );
 
   try {
