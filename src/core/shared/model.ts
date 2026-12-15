@@ -14,6 +14,19 @@ export const OMLX_MODEL =
   process.env.OMLX_MODEL ?? 'Qwen4-35B-A3B-oQ4e-mtp';
 export const OMLX_REASONING_EFFORT =
   process.env.OMLX_REASONING_EFFORT ?? 'xhigh';
+/** 默认上下文窗口大小（Token 数），可通过 OMLX_CONTEXT_WINDOW 环境变量覆盖。 */
+export const OMLX_CONTEXT_WINDOW = parsePositiveInt(process.env.OMLX_CONTEXT_WINDOW, 131_072);
+/** 自动上下文压缩预留空间（Token 数），当输入达到 contextWindow - reserveTokens 时触发。 */
+export const OMLX_COMPACT_RESERVE_TOKENS = parsePositiveInt(
+  process.env.OMLX_COMPACT_RESERVE_TOKENS,
+  16_384
+);
+
+/** 解析环境变量中的正整数配置，缺失或非法时回退默认值。 */
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = raw !== undefined ? Number(raw) : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 /** OpenAI 兼容模型客户端（默认连接 .env 中的 oMLX 服务），并注入推理强度参数。 */
 export const omlx = createOpenAICompatible({

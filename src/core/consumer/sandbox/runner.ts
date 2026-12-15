@@ -10,7 +10,7 @@ import {
 } from '../../shared/tools.ts';
 import type { DomainToolSpec } from '../../contract/tools.ts';
 import type { CallMessage, DoneMessage, ReplyMessage, RunMessage } from './type/protocol.ts';
-import type { ScriptResult } from './type/runtime.ts';
+import type { QuickJsRunnerOptions, ScriptResult } from './type/runtime.ts';
 
 /**
  * 基于单 Worker 线程 + QuickJS (WASM) 的脚本沙箱运行器：
@@ -22,6 +22,9 @@ export class QuickJsRunner {
   private readonly cwd: string;
   /** 按工具名索引的外部/领域工具注册表。 */
   private readonly catalog: Map<string, DomainToolSpec>;
+  /** 单次脚本从 Worker 捕获回传的最大 UTF-8 字节数与最大行数。 */
+  private readonly maxOutputBytes: number;
+  private readonly maxOutputLines: number;
   /** 递增脚本执行序号（runId），用于丢弃过期 Worker 回包。 */
   private sequence = 0;
   /** FIFO 串行队列尾节点，保证顶层脚本严格按提交顺序执行。 */
@@ -30,10 +33,16 @@ export class QuickJsRunner {
   private cancel?: (reason: string) => void;
   private closed = false;
 
-  /** 初始化运行器，绑定工作区根目录并建立可选外部/领域工具索引表。 */
-  constructor(cwd: string, extraTools: DomainToolSpec[] = []) {
+  /** 初始化运行器，绑定工作区根目录、可选外部/领域工具索引表及输出捕获上限。 */
+  constructor(
+    cwd: string,
+    extraTools: DomainToolSpec[] = [],
+    options: QuickJsRunnerOptions = {}
+  ) {
     this.cwd = cwd;
     this.catalog = new Map(extraTools.map((t) => [t.name, t]));
+    this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_BYTES;
+    this.maxOutputLines = options.maxOutputLines ?? DEFAULT_MAX_LINES;
   }
 
   /** 返回当前存活 Worker 线程的 ID；未启动或已关闭时为 undefined。 */
@@ -131,8 +140,8 @@ export class QuickJsRunner {
         type: 'run',
         runId,
         code,
-        maxBytes: DEFAULT_MAX_BYTES,
-        maxLines: DEFAULT_MAX_LINES,
+        maxBytes: this.maxOutputBytes,
+        maxLines: this.maxOutputLines,
         timeoutMs,
       });
     });

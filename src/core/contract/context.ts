@@ -86,6 +86,8 @@ export interface AgentContext {
   attach(source: EventSource): Unsubscribe;
   /** 可选：通知上下文进入第 step 轮推理态（不执行全量投影渲染，供外层缓存装饰器避免重复渲染）。 */
   beginStep?(step: number): void;
+  /** 可选：在不进入新一轮推理态的前提下，获取当前与热缓存前缀对齐的 StepMaterial 快照（供 Cache-Safe Fork 压缩复用前缀）。 */
+  snapshotMaterial?(): Promise<StepMaterial> | StepMaterial;
   /** 为第 step 轮（从 0 开始）将当前 Snippet[] 投影渲染为本轮所需的系统指令、消息历史与工具声明。 */
   prepare(step: number): Promise<StepMaterial> | StepMaterial;
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于审计、调试或持久化。 */

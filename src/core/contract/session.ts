@@ -1,6 +1,7 @@
 import type { AgentRunResult } from './agent.ts';
 import type { AgentContext, AgentPromptInput } from './context.ts';
 import type { EventBus } from './event.ts';
+import type { CompactionResult } from './producer.ts';
 
 /**
  * 长驻 Agent 会话契约（外部事件驱动的“大循环”）：
@@ -15,6 +16,8 @@ export interface AgentSession {
   readonly context: AgentContext;
   /** 便捷入口：发射 `user.message` 事件并等待本次触发的小循环执行完毕返回汇总结果。 */
   send(input: AgentPromptInput): Promise<AgentRunResult>;
+  /** 可选：手动触发一次上下文压缩（排入与大循环一致的 FIFO 串行队列，避免与在途推理并发）。 */
+  compact?(focus?: string): Promise<CompactionResult>;
   /** 等待当前已入队的全部大循环轮次串行执行完毕。 */
   whenIdle(): Promise<void>;
   /** 关闭整场会话：等待在途轮次结束、发射 session.ended、冲刷输出、释放沙箱并解绑全部订阅。 */

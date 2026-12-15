@@ -14,6 +14,12 @@ export const eventSourceTagSchema = z.enum([
 /** Snippet 渲染槽位校验 Schema。 */
 export const snippetSlotSchema = z.enum(['instruction', 'timeline']);
 
+/** 上下文压缩触发原因校验 Schema。 */
+export const compactionReasonSchema = z.enum(['threshold', 'manual']);
+
+/** 上下文压缩策略校验 Schema。 */
+export const compactionStrategySchema = z.enum(['fork', 'standalone']);
+
 const baseEnvelopeFields = {
   source: eventSourceTagSchema,
   timestamp: z.number().finite(),
@@ -111,6 +117,22 @@ export const snippetRemovedEventSchema = z.object({
   }),
 });
 
+/** `context.compacted` 领域事件校验 Schema。 */
+export const contextCompactedEventSchema = z.object({
+  ...baseEnvelopeFields,
+  type: z.literal('context.compacted'),
+  payload: z.object({
+    summaryId: z.string().min(1),
+    summary: z.string().min(1),
+    reason: compactionReasonSchema,
+    strategy: compactionStrategySchema,
+    removedSnippetIds: z.array(z.string().min(1)),
+    beforeInputTokens: z.number().nonnegative(),
+    usage: z.object({}).passthrough().optional(),
+    focus: z.string().optional(),
+  }),
+});
+
 /** `run.completed` 领域事件校验 Schema。 */
 export const runCompletedEventSchema = z.object({
   ...baseEnvelopeFields,
@@ -143,6 +165,7 @@ export const agentEventSchema = z.discriminatedUnion('type', [
   toolCompletedEventSchema,
   snippetUpsertedEventSchema,
   snippetRemovedEventSchema,
+  contextCompactedEventSchema,
   runCompletedEventSchema,
   sessionEndedEventSchema,
 ]);

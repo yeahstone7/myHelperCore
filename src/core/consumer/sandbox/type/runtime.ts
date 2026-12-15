@@ -15,6 +15,14 @@ export interface ScriptResult {
   innerCalls: Record<string, number>;
 }
 
+/** QuickJsRunner 沙箱运行器的可选输出捕获上限配置。 */
+export interface QuickJsRunnerOptions {
+  /** 单次脚本允许从 Worker 捕获回传的最大 UTF-8 字节数（默认 50 KiB）。 */
+  maxOutputBytes?: number;
+  /** 单次脚本允许从 Worker 捕获回传的最大行数（默认 2000 行）。 */
+  maxOutputLines?: number;
+}
+
 /** Worker 内当前正在执行的脚本上下文状态，用于匹配异步回包。 */
 export interface ActiveRun {
   runId: number;

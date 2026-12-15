@@ -92,16 +92,18 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | [index.ts](./index.ts) | 统一类型出口 | 聚合转发全部契约，供外部一次性 `import type` |
 | [event.ts](./event.ts) | `AgentEvent`、`EventSource`、`EventEmitter`、`EventBus` | 事件源契约：只读订阅与强类型 Schema 发射 |
-| [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet 与槽位投影渲染 |
+| [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet、槽位投影渲染与无副作用热前缀快照（`snapshotMaterial`） |
 | [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)` 与 `getTools(emitter)` 无侵入扩展 |
-| [producer.ts](./producer.ts) | `AgentProducer` | 生产层契约：驱动单次大循环内的小循环（ReAct Loop）并产出结果 |
-| [session.ts](./session.ts) | `AgentSession` | 会话层契约：外部事件驱动的跨轮大循环（长驻上下文、串行队列与统一关闭） |
+| [producer.ts](./producer.ts) | `AgentProducer`、`CompactionProducer`、`CompactionConfig` | 生产层契约：驱动单次小循环（ReAct Loop）与独立上下文压缩生产器 |
+| [session.ts](./session.ts) | `AgentSession` | 会话层契约：外部事件驱动的跨轮大循环（长驻上下文、串行队列、手动/自动压缩与统一关闭） |
 | [consumer.ts](./consumer.ts) | `StreamConsumer`、`StreamChunk`、`ToolExecutionRecord` | 消费层契约：流展示、工具执行与领域事件发射 |
 | [agent.ts](./agent.ts) | `RunAgentOptions`、`StepMetric`、`ToolCallMetric`、`AgentRunResult` | 跨场景统一输入配置（含 `features`）与指标产物 |
 | [tools.ts](./tools.ts) | `DomainToolSpec`、`ReadInput` / `WriteInput` / `EditInput` / `BashInput` | 外部领域工具与宿主原语的数据契约 |
 
 ### 3.1 事件源与 `Snippet` 不变式
 - **同步屏障**：`EventEmitter.emit(event)` 必须先经 Schema 校验，再按注册顺序依次 `await` 全部监听器完成后返回，避免下一轮 `prepare()` 读到陈旧状态。
-- **KV Cache 前缀冻结与语义 Diff**：原材料层由**逻辑视图（`SnippetContext`）**与**冻结前缀视图（`FrozenPrefixContext` 装饰器）**双视图协作。`SnippetContext` 维护真实逻辑状态；`FrozenPrefixContext` 在首轮冻结 `instructions` 并在后续轮次严格 Append-Only——对比第 $n$ 与 $n+1$ 轮逻辑快照，若已冻结的前缀或旧块发生更新/删除，不动历史前缀而将 Snippet 级语义 diff（`<context_update>`）追加到队尾作为用户消息，并预留 `rebaseline()` 供未来压缩时一次性压实重算。
+- **KV Cache 前缀冻结与语义 Diff**：原材料层由**逻辑视图（`SnippetContext`）**与**冻结前缀视图（`FrozenPrefixContext` 装饰器）**双视图协作。`SnippetContext` 维护真实逻辑状态；`FrozenPrefixContext` 在首轮冻结 `instructions` 并在后续轮次严格 Append-Only——对比第 $n$ 与 $n+1$ 轮逻辑快照，若已冻结的前缀或旧块发生更新/删除，不动历史前缀而将 Snippet 级语义 diff（`<context_update>`）追加到队尾作为用户消息。
+- **单档高水位 Cache-Safe Fork 压缩与 `context.compacted`**：输入 Token 达到高水位（`contextWindow - reserveTokens`）或手动调用 `session.compact(focus?)` 时，独立 `CompactionProducer` 通过 `context.snapshotMaterial()` 原封不动复用热前缀 `instructions + tools + messages`，尾部追加 `<compact_request>`（`toolChoice: 'none'`）生成交接摘要（超窗时降级独立摘要），随后发射 `context.compacted` 事件：`SnippetContext` 精确移除折叠片段并原地写入 `<summary>`（保留 `instruction` 与活跃扩展 `BlockSnippet`），`FrozenPrefixContext` 监听后自动 `rebaseline()` 重建新基线。
+- **超长工具输出无损落盘（10 KiB 索引卡片）**：`RunJsConsumer` 在输出超过 10 KiB 时将完整原文写入 `.myhelper/tool-outputs/`，仅向模型返回头尾预览、元信息、文件路径与克制按需读取引导，既防止上下文骤胀又保证信息零丢失、KV Cache 零破坏。
 - **Turn 原子性**：单轮 `assistantMessages` 与对应 `toolResults` 强制绑定在同一个 `TurnSnippet` 中，未来做压缩或裁剪时不可拆散。
 - **消费层无回拉后门**：`StreamConsumer` 不再暴露 `drainToolResults()`；工具完成后统一发射 `tool.completed`，并行工具通过 `settleStep(step)` 保证按触发顺序发完后再结束本轮。

@@ -15,7 +15,13 @@ import {
   type SlashCommand,
 } from '@earendil-works/pi-tui';
 import { createAgentSession } from '../core/agent.ts';
-import type { AgentFeature, AgentRunResult, AgentSession } from '../core/contract/index.ts';
+import type {
+  AgentFeature,
+  AgentRunResult,
+  AgentSession,
+  ContextCompactedEvent,
+  Unsubscribe,
+} from '../core/contract/index.ts';
 import { requestedCalls } from '../core/shared/metrics.ts';
 import { OMLX_MODEL } from '../core/shared/model.ts';
 import { createJsonlLoggerFeature } from '../features/logger/index.ts';
@@ -62,18 +68,29 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
 
   // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear 时重建全新会话与日志）
   let logFilePath = '';
+  let unsubCompacted: Unsubscribe | null = null;
   const openSession = async () => {
+    unsubCompacted?.();
     const logger = createJsonlLoggerFeature({ cwd });
     logFilePath = logger.filePath;
     const features: AgentFeature[] = [logger];
     if (skills.length > 0) features.push(createSkillFeature(skills));
 
-    return sessionFactory({
+    const next = await sessionFactory({
       cwd,
       maxSteps: options.maxSteps,
       streamConsumer,
       features,
     });
+    unsubCompacted = next.bus.on('context.compacted', (event) => {
+      const inTok = event.payload.usage?.inputTokens ?? 0;
+      const outTok = event.payload.usage?.outputTokens ?? 0;
+      stats.totalTokens += inTok + outTok;
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(formatCompactionNotice(event), 1, 0));
+      updateStatusBar();
+    });
+    return next;
   };
   let session: AgentSession = await openSession();
 
@@ -114,6 +131,8 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     activeLoader = null;
     await terminal.drainInput(150, 30);
     tui.stop();
+    unsubCompacted?.();
+    unsubCompacted = null;
     await session.close();
     resolveExit();
   };
@@ -179,6 +198,12 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
       return;
     }
 
+    if (cmd === '/compact') {
+      const focus = command.slice(cmd.length).trim() || undefined;
+      await runCompact(focus);
+      return;
+    }
+
     if (cmd === '/clear') {
       busy = true;
       editor.disableSubmit = true;
@@ -198,6 +223,44 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     }
 
     await runTurn(command);
+  }
+
+  /** 触发一次手动上下文压缩并展示加载状态或空操作/错误反馈。 */
+  async function runCompact(focus?: string): Promise<void> {
+    if (!session.compact) {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(styles.gray('Compaction is not enabled for this session.'), 1, 0));
+      tui.requestRender();
+      return;
+    }
+
+    busy = true;
+    editor.disableSubmit = true;
+    activeLoader = new Loader(tui, styles.cyan, styles.gray, 'Compacting context...');
+    loaderSlot.addChild(new Spacer(1));
+    loaderSlot.addChild(activeLoader);
+    activeLoader.start();
+    tui.requestRender();
+
+    try {
+      const res = await session.compact(focus);
+      if (!res.compacted) {
+        transcript.addChild(new Spacer(1));
+        transcript.addChild(new Text(styles.gray('Nothing to compact yet.'), 1, 0));
+        tui.requestRender();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(styles.boldRed(`✗ Compact error: ${message}`), 1, 0));
+      tui.requestRender();
+    } finally {
+      stopLoader(loaderSlot, activeLoader);
+      activeLoader = null;
+      busy = false;
+      editor.disableSubmit = false;
+      tui.requestRender();
+    }
   }
 
   /** 将用户输入渲染进历史流并触发一轮 AgentSession 大循环，完成后打印耗时与 Token 摘要。 */
@@ -253,7 +316,9 @@ function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: 
     `${styles.boldCyan('myHelperCore')} ${styles.gray('·')} ${styles.bold(OMLX_MODEL)}`,
     styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),
     styles.gray(`log: ${displayLog}`),
-    styles.gray('Enter send · Shift+Enter newline · @ files · /help /skills /log /clear /exit · Ctrl+C quit'),
+    styles.gray(
+      'Enter send · Shift+Enter newline · @ files · /help /skills /compact /log /clear /exit · Ctrl+C quit'
+    ),
   ];
   box.addChild(new Text(lines.join('\n'), 0, 0));
   return box;
@@ -282,6 +347,17 @@ function formatTurnFooter(run: AgentRunResult): string {
   );
 }
 
+/** 构造自动或手动上下文压缩完成后的状态提示行。 */
+function formatCompactionNotice(event: ContextCompactedEvent): string {
+  const { strategy, reason, removedSnippetIds, usage } = event.payload;
+  const inTok = usage?.inputTokens ?? 0;
+  const cacheRead = usage?.inputTokenDetails?.cacheReadTokens ?? 0;
+  const tokenNote = inTok > 0 ? ` · in ${inTok.toLocaleString()} (cache ${cacheRead.toLocaleString()})` : '';
+  return styles.cyan(
+    `⚡ Context compacted (${strategy} · ${reason} · ${removedSnippetIds.length} snippets → summary${tokenNote})`
+  );
+}
+
 /** 停止并移除当前活跃的加载动画组件。 */
 function stopLoader(loaderSlot: Container, loader: Loader | null): void {
   loader?.stop();
@@ -293,6 +369,7 @@ function buildSlashCommands(): SlashCommand[] {
   return [
     { name: 'help', description: 'Show keyboard shortcuts and slash commands' },
     { name: 'skills', description: 'List loaded skills from skills/ directories' },
+    { name: 'compact', description: 'Compact history into a handoff summary (optional focus)' },
     { name: 'log', description: 'Show current session JSONL log file path' },
     { name: 'clear', description: 'Clear transcript and start a fresh AgentSession' },
     { name: 'exit', description: 'Close session and quit TUI' },
@@ -307,6 +384,7 @@ function formatHelpText(): string {
     `${styles.cyan('Shift+Enter')}     Insert newline`,
     `${styles.cyan('@<query>')}        Fuzzy file picker in workspace`,
     `${styles.cyan('/skills')}         List loaded skills`,
+    `${styles.cyan('/compact [focus]')} Compact history via Cache-Safe Fork`,
     `${styles.cyan('/log')}            Show JSONL session log path`,
     `${styles.cyan('/clear')}          Clear history and reset session`,
     `${styles.cyan('/exit / Ctrl+C')}  Close sandbox and quit`,

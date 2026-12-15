@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  DEFAULT_OFFLOAD_THRESHOLD_BYTES,
+  offloadLargeOutput,
+} from '../src/core/consumer/output-offload.ts';
+import { RunJsConsumer } from '../src/core/consumer/run-js.ts';
+import { InMemoryEventBus } from '../src/core/event/bus.ts';
+
+test('offloadLargeOutput passes outputs at or below 10 KiB through untouched without creating files', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-offload-small-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const exactLimit = 'a'.repeat(DEFAULT_OFFLOAD_THRESHOLD_BYTES);
+  const res = await offloadLargeOutput({
+    cwd,
+    sessionTag: 'test-session',
+    step: 0,
+    callSeq: 1,
+    output: exactLimit,
+  });
+
+  assert.equal(res.offloaded, false);
+  assert.equal(res.relativePath, undefined);
+  assert.equal(res.text, exactLimit);
+  assert.equal(res.totalBytes, DEFAULT_OFFLOAD_THRESHOLD_BYTES);
+});
+
+test('offloadLargeOutput saves full multiline output >10 KiB to disk and returns head/tail index card', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-offload-multi-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const rawLines = Array.from({ length: 400 }, (_, i) => `line-${i + 1}: ${'x'.repeat(32)}`);
+  const raw = rawLines.join('\n');
+  assert.ok(Buffer.byteLength(raw, 'utf8') > DEFAULT_OFFLOAD_THRESHOLD_BYTES);
+
+  const res = await offloadLargeOutput({
+    cwd,
+    sessionTag: 'test-session',
+    step: 2,
+    callSeq: 3,
+    output: raw,
+  });
+
+  assert.equal(res.offloaded, true);
+  assert.equal(res.relativePath, '.myhelper/tool-outputs/test-session/step-2-call-3.txt');
+  assert.ok(Buffer.byteLength(res.text, 'utf8') < DEFAULT_OFFLOAD_THRESHOLD_BYTES);
+  assert.match(res.text, /Output Index Card/);
+  assert.match(res.text, /Full output saved to: \.myhelper\/tool-outputs\/test-session\/step-2-call-3\.txt/);
+  assert.match(res.text, /Read this file with restraint and strictly on demand/);
+  assert.match(res.text, /line-1:/);
+  assert.match(res.text, /line-400:/);
+  assert.match(res.text, /omitted \d+ lines/);
+
+  // 验证落盘文件与原始输出逐字节完全一致
+  const saved = await readFile(join(cwd, res.relativePath!), 'utf8');
+  assert.equal(saved, raw);
+});
+
+test('offloadLargeOutput slices giant single-line UTF-8 text cleanly without broken replacement characters', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-offload-utf8-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const raw = `HEAD_${'中'.repeat(5000)}_TAIL`;
+  const res = await offloadLargeOutput({
+    cwd,
+    sessionTag: 'utf8-session',
+    step: 0,
+    callSeq: 1,
+    output: raw,
+  });
+
+  assert.equal(res.offloaded, true);
+  assert.equal(res.text.includes('\ufffd'), false);
+  assert.match(res.text, /HEAD_/);
+  assert.match(res.text, /_TAIL/);
+  assert.ok(Buffer.byteLength(res.text, 'utf8') < 6000);
+
+  const saved = await readFile(join(cwd, res.relativePath!), 'utf8');
+  assert.equal(saved, raw);
+});
+
+test('RunJsConsumer offloads >10 KiB (including >50 KiB) outputs losslessly and lets subsequent run_js read targeted lines', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-runjs-offload-'));
+  const bus = new InMemoryEventBus();
+  const consumer = new RunJsConsumer({ cwd, emitter: bus });
+  t.after(async () => {
+    await consumer.close();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  // Step 0：脚本产出约 60 KiB（超过旧 50 KiB 沙箱上限与 10 KiB 落盘阈值），验证完整无损落盘 + 返回索引卡片
+  consumer.beginStep(0);
+  await consumer.consume({
+    type: 'tool-call',
+    toolCallId: 'call-big',
+    toolName: 'run_js',
+    input: {
+      code: 'return Array.from({ length: 1500 }, (_, i) => `row-${i + 1}:${"z".repeat(32)}`).join("\\n")',
+    },
+  });
+  await consumer.settleStep(0);
+
+  const completed0 = bus.getHistory().find((e) => e.type === 'tool.completed' && e.step === 0);
+  assert.ok(completed0?.type === 'tool.completed');
+  const cardText = String(
+    (completed0.payload.record.resultPart.output as { value?: unknown }).value ?? ''
+  );
+  assert.match(cardText, /Exit code: 0/);
+  assert.match(cardText, /Output Index Card/);
+  assert.match(cardText, /row-1:/);
+  assert.match(cardText, /row-1500:/);
+  assert.ok(Buffer.byteLength(cardText, 'utf8') < DEFAULT_OFFLOAD_THRESHOLD_BYTES);
+
+  const pathMatch = cardText.match(/Full output saved to: ([^\n]+)/);
+  assert.ok(pathMatch?.[1], 'expected saved output path in index card');
+  const savedRelPath = pathMatch[1];
+
+  // Step 1：模拟模型按需克制读取落盘文件中间的第 750~752 行，验证中间行零丢失
+  consumer.beginStep(1);
+  await consumer.consume({
+    type: 'tool-call',
+    toolCallId: 'call-read-slice',
+    toolName: 'run_js',
+    input: {
+      code: `return await tools.read({ path: ${JSON.stringify(savedRelPath)}, offset: 750, limit: 3 })`,
+    },
+  });
+  await consumer.settleStep(1);
+
+  const completed1 = bus.getHistory().find((e) => e.type === 'tool.completed' && e.step === 1);
+  assert.ok(completed1?.type === 'tool.completed');
+  const sliceText = String(
+    (completed1.payload.record.resultPart.output as { value?: unknown }).value ?? ''
+  );
+  assert.match(sliceText, /row-750:/);
+  assert.match(sliceText, /row-751:/);
+  assert.match(sliceText, /row-752:/);
+});

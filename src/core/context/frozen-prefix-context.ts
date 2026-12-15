@@ -32,14 +32,40 @@ export class FrozenPrefixContext implements AgentContext {
     this.logical = logical;
   }
 
-  /** 将事件源订阅直接透传给底层逻辑视图，避免双份订阅造成状态分叉。 */
+  /** 透传底层事件订阅，并在底层完成 context.compacted 更新后自动触发 rebaseline() 重建物理前缀。 */
   attach(source: EventSource): Unsubscribe {
-    return this.logical.attach(source);
+    const detachLogical = this.logical.attach(source);
+    const detachCompacted = source.on('context.compacted', () => {
+      this.rebaseline();
+    });
+
+    return () => {
+      detachCompacted();
+      detachLogical();
+    };
   }
 
   /** 将轮次开始信号透传给底层逻辑视图，支持装饰器多层嵌套组合。 */
   beginStep(step: number): void {
     this.logical.beginStep?.(step);
+  }
+
+  /** 在不切换推理态的前提下对齐增量并返回与当前热 KV Cache 字节一致的 StepMaterial（供 Cache-Safe Fork 使用）。 */
+  async snapshotMaterial(): Promise<StepMaterial> {
+    if (this.frozenInstructions === null) {
+      const baseline = this.logical.snapshotMaterial
+        ? await this.logical.snapshotMaterial()
+        : await this.logical.prepare(0);
+      this.captureBaseline(baseline, this.logical.getSnippets());
+    } else {
+      this.appendRoundDelta(this.logical.getSnippets());
+    }
+
+    return {
+      instructions: this.frozenInstructions!,
+      messages: [...this.frozenMessages],
+      tools: this.frozenTools!,
+    };
   }
 
   /**

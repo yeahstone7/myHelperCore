@@ -5,6 +5,12 @@ import type { SnippetSlot } from './context.ts';
 /** 领域事件发射来源标签，用于追踪事件归属与审计。 */
 export type EventSourceTag = 'user' | 'producer' | 'consumer' | 'context' | 'feature' | 'system';
 
+/** 上下文压缩触发原因：达到高水位阈值自动触发，或用户显式手动触发。 */
+export type CompactionReason = 'threshold' | 'manual';
+
+/** 上下文压缩实际执行的策略：复用热前缀的 Cache-Safe Fork，或超窗降级独立摘要。 */
+export type CompactionStrategy = 'fork' | 'standalone';
+
 /** 所有领域事件共享的公共信封字段。 */
 export interface BaseAgentEvent {
   /** 事件唯一类型标识（用于 Schema 区分与按类型订阅）。 */
@@ -78,6 +84,27 @@ export interface SnippetRemovedEvent extends BaseAgentEvent {
   };
 }
 
+/** 上下文压缩完成后的领域事件：通知原材料层用摘要替换旧时间线并重建物理冻结前缀。 */
+export interface ContextCompactedEvent extends BaseAgentEvent {
+  type: 'context.compacted';
+  payload: {
+    /** 本次压缩写入的摘要块唯一标识（通常固定复用 `context:summary`）。 */
+    summaryId: string;
+    /** 压缩生成的结构化交接摘要正文（不含外层 XML 标签）。 */
+    summary: string;
+    reason: CompactionReason;
+    strategy: CompactionStrategy;
+    /** 本次被折叠移除的旧时间线 Snippet ID 列表（供原材料层精确替换与日志回放）。 */
+    removedSnippetIds: string[];
+    /** 触发前最近一步观测到的输入 Token 数（手动触发且尚无统计时为 0）。 */
+    beforeInputTokens: number;
+    /** 可选：本次压缩调用自身的 Token 统计（含缓存读取数，便于观察 Fork 命中率）。 */
+    usage?: LanguageModelUsage;
+    /** 可选：调用方指定的重点保留方向。 */
+    focus?: string;
+  };
+}
+
 /** 单次大循环触发的生产小循环（ReAct Loop）收敛结束后的语义事件。 */
 export interface RunCompletedEvent extends BaseAgentEvent {
   type: 'run.completed';
@@ -121,6 +148,7 @@ export type AgentEvent =
   | ToolCompletedEvent
   | SnippetUpsertedEvent
   | SnippetRemovedEvent
+  | ContextCompactedEvent
   | RunCompletedEvent
   | SessionEndedEvent;
 

@@ -1,7 +1,8 @@
+import type { LanguageModelUsage } from 'ai';
 import type { AgentRunResult } from './agent.ts';
 import type { StreamConsumer } from './consumer.ts';
 import type { AgentContext } from './context.ts';
-import type { EventBus } from './event.ts';
+import type { CompactionReason, CompactionStrategy, EventBus } from './event.ts';
 
 /**
  * 生产层核心契约：协同原材料层（AgentContext）、消费层（StreamConsumer）与事件源（EventBus），
@@ -10,4 +11,59 @@ import type { EventBus } from './event.ts';
 export interface AgentProducer {
   /** 执行完整的多轮生产循环，直至模型自然收敛或达到最大轮次上限。 */
   produce(context: AgentContext, consumer: StreamConsumer, eventBus: EventBus): Promise<AgentRunResult>;
+}
+
+/** 自动上下文压缩阈值与开关配置契约。 */
+export interface CompactionConfig {
+  /** 是否在输入 Token 达到高水位时自动执行压缩，默认 true。 */
+  enabled?: boolean;
+  /** 模型上下文窗口总容量（Token 数），默认读取环境变量或 131072。 */
+  contextWindow?: number;
+  /** 预留给模型生成、摘要提示与安全裕量的 Token 数，默认 16384；当 inputTokens >= contextWindow - reserveTokens 时触发。 */
+  reserveTokens?: number;
+}
+
+/** 单次上下文压缩请求的入参选项。 */
+export interface CompactOptions {
+  /** 触发来源：达到阈值自动触发或用户手动触发，默认 'manual'。 */
+  reason?: CompactionReason;
+  /** 可选：用户通过 `/compact <focus>` 指定的重点保留方向。 */
+  focus?: string;
+  /** 触发前最近一步观测到的输入 Token 数（供事件审计记录）。 */
+  beforeInputTokens?: number;
+  /** 可选：触发本次自动压缩的推理轮次编号。 */
+  step?: number;
+}
+
+/** 单次上下文压缩的执行结果摘要。 */
+export interface CompactionResult {
+  /** 是否实际执行了压缩（无可折叠历史时为 false）。 */
+  compacted: boolean;
+  /** 实际采用的压缩策略（fork 或 standalone）；未压缩时为 undefined。 */
+  strategy?: CompactionStrategy;
+  /** 写入上下文的摘要块唯一标识。 */
+  summaryId?: string;
+  /** 压缩生成的结构化交接摘要正文。 */
+  summary?: string;
+  /** 本次被折叠移除的旧时间线 Snippet 数量。 */
+  removedCount: number;
+  /** 压缩触发前观测到的输入 Token 数。 */
+  beforeInputTokens: number;
+  /** 本次压缩 LLM 请求自身的 Token 统计（含缓存命中数）。 */
+  usage?: LanguageModelUsage;
+  /** 跳过压缩时的原因说明（如 'nothing_to_compact'）。 */
+  skippedReason?: string;
+}
+
+/**
+ * 独立上下文压缩生产器契约：
+ * 读取当前上下文并产出结构化交接摘要，通过向 EventBus 发射 `context.compacted` 事件驱动原材料层折叠历史与重建前缀基线。
+ */
+export interface CompactionProducer {
+  /** 对当前上下文执行一次压缩并在完成后发射 `context.compacted` 领域事件。 */
+  compact(
+    context: AgentContext,
+    eventBus: EventBus,
+    options?: CompactOptions
+  ): Promise<CompactionResult>;
 }

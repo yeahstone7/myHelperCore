@@ -3,6 +3,7 @@ import type {
   AgentContext,
   AgentPromptInput,
   BlockSnippet,
+  ContextCompactedEvent,
   ContextSnippet,
   EventSource,
   ModelStepCompletedEvent,
@@ -59,6 +60,7 @@ export class SnippetContext implements AgentContext {
       source.on('model.step.completed', (e) => this.onModelStepCompleted(e)),
       source.on('snippet.upserted', (e) => this.onSnippetUpserted(e)),
       source.on('snippet.removed', (e) => this.onSnippetRemoved(e)),
+      source.on('context.compacted', (e) => this.onContextCompacted(e)),
     ];
 
     const detach: Unsubscribe = () => {
@@ -77,16 +79,20 @@ export class SnippetContext implements AgentContext {
     this.inFlightStep = step;
   }
 
-  /** 为第 step 轮将当前 Snippet 集合投影渲染为不可变的 StepMaterial 快照。 */
-  prepare(step: number): StepMaterial {
-    this.beginStep(step);
+  /** 在不改变推理态的前提下投影当前 Snippet 集合，供 Cache-Safe Fork 压缩读取完整快照。 */
+  snapshotMaterial(): StepMaterial {
     const { instructions, messages } = renderSnippets(this.snippets.values());
-
     return {
       instructions,
       messages,
       tools: this.tools,
     };
+  }
+
+  /** 为第 step 轮将当前 Snippet 集合投影渲染为不可变的 StepMaterial 快照。 */
+  prepare(step: number): StepMaterial {
+    this.beginStep(step);
+    return this.snapshotMaterial();
   }
 
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于外部审计与持久化。 */
@@ -187,7 +193,53 @@ export class SnippetContext implements AgentContext {
     this.snippets.delete(event.payload.id);
     this.pendingAfterTurn.delete(event.payload.id);
   }
+
+  /**
+   * 处理 context.compacted 事件：
+   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` 交接块，
+   * 完整保留系统指令与所有活跃扩展 BlockSnippet（如规则/记忆等通用语义块）。
+   */
+  private onContextCompacted(event: ContextCompactedEvent): void {
+    const { summaryId, summary, reason, strategy, removedSnippetIds } = event.payload;
+    const removedSet = new Set(removedSnippetIds);
+    const summarySnippet: BlockSnippet = {
+      id: summaryId,
+      kind: 'block',
+      slot: 'timeline',
+      tag: 'summary',
+      attrs: { reason, strategy },
+      content: `${COMPACTION_HANDOFF_HEADER}\n\n${summary}`,
+      createdAt: event.timestamp,
+      source: event.source,
+    };
+
+    const previousEntries = [...this.snippets.entries()];
+    this.snippets.clear();
+
+    // 在首个被折叠片段的原位置写入新摘要块，确保其余保留片段（如活跃扩展块）维持原有顺序
+    let inserted = false;
+    for (const [id, snippet] of previousEntries) {
+      if (removedSet.has(id) || id === summaryId) {
+        if (!inserted) {
+          this.snippets.set(summaryId, summarySnippet);
+          inserted = true;
+        }
+        continue;
+      }
+      this.snippets.set(id, snippet);
+    }
+
+    if (!inserted) {
+      this.snippets.set(summaryId, summarySnippet);
+    }
+    for (const id of removedSet) {
+      this.pendingAfterTurn.delete(id);
+    }
+  }
 }
+
+const COMPACTION_HANDOFF_HEADER =
+  'Earlier conversation history was compacted into the checkpoint summary below. Continue seamlessly from this state without repeating already completed work.';
 
 /** 将二选一的 prompt 或 messages 归一化为独立的 ModelMessage 数组副本，供发射 user.message 事件使用。 */
 export function normalizePromptInput(input: AgentPromptInput): ModelMessage[] {

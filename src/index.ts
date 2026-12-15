@@ -92,10 +92,18 @@ async function runInteractiveLoop(
   logFilePath: string
 ): Promise<void> {
   const session = await createAgentSession(options);
+  const unsubCompact = session.bus.on('context.compacted', (event) => {
+    const { strategy, reason, removedSnippetIds, usage } = event.payload;
+    const inTok = usage?.inputTokens ?? 0;
+    const cacheRead = usage?.inputTokenDetails?.cacheReadTokens ?? 0;
+    console.error(
+      `[myHelper] context compacted (${strategy}, ${reason}, ${removedSnippetIds.length} snippets -> summary, in=${inTok}, cache=${cacheRead})`
+    );
+  });
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   const skillsLabel = skillNames.length > 0 ? skillNames.join(', ') : 'none';
   console.error(
-    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}], log=${logFilePath}). Type /exit or Ctrl+D to quit.`
+    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}], log=${logFilePath}). Type /compact [focus], /exit or Ctrl+D.`
   );
 
   try {
@@ -111,6 +119,18 @@ async function runInteractiveLoop(
       if (!prompt) continue;
       if (prompt === '/exit' || prompt === '/quit') break;
 
+      if (prompt === '/compact' || prompt.startsWith('/compact ')) {
+        const focus = prompt.slice('/compact'.length).trim() || undefined;
+        try {
+          const res = await session.compact?.(focus);
+          if (!res?.compacted) console.error('[myHelper] nothing to compact yet.');
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`[myHelper compact error] ${message}`);
+        }
+        continue;
+      }
+
       // 单轮大循环异常不击垮整场会话，汇报错误后继续等待下一条外部输入
       try {
         const run = await session.send({ prompt });
@@ -121,6 +141,7 @@ async function runInteractiveLoop(
       }
     }
   } finally {
+    unsubCompact();
     rl.close();
     await session.close();
   }

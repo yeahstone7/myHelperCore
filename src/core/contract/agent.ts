@@ -2,6 +2,7 @@ import type { StreamConsumer } from './consumer.ts';
 import type { AgentPromptInput } from './context.ts';
 import type { EventBus } from './event.ts';
 import type { AgentFeature } from './feature.ts';
+import type { CompactionConfig, CompactionProducer } from './producer.ts';
 import type { DomainToolSpec } from './tools.ts';
 
 /** 长驻会话（大循环）的配置契约：不含单次提示词，会话启动后由外部事件驱动运行。 */
@@ -23,6 +24,12 @@ export interface AgentSessionOptions {
   streamConsumer?: StreamConsumer;
   /** 可选：外部注入的事件总线，便于调用方提前订阅领域事件或采集事件历史。 */
   eventBus?: EventBus;
+  /** 可选：`run_js` 输出触发无损落盘与索引卡片的 UTF-8 字节阈值，默认 10 KiB（10240）。 */
+  outputOffloadBytes?: number;
+  /** 可选：自动上下文压缩配置（窗口大小、预留预算与开关）。 */
+  compaction?: CompactionConfig;
+  /** 可选：外部注入的自定义上下文压缩生产器（如远端服务端压缩实现）。 */
+  compactor?: CompactionProducer;
 }
 
 /** 单次运行 Agent（创建会话 -> 发送一条输入 -> 关闭会话）的顶层配置契约。 */

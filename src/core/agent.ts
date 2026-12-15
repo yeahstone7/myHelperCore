@@ -10,13 +10,19 @@ import type {
 } from './contract/index.ts';
 import { InMemoryEventBus } from './event/bus.ts';
 import { AiSdkAgentProducer } from './producer/agent-loop.ts';
+import { AiSdkCompactionProducer } from './producer/compaction.ts';
 import { AgentSessionRuntime } from './session/agent-session.ts';
 import { attachFeatures, collectFeatureTools } from './shared/feature-host.ts';
-import { localModel, OMLX_MODEL } from './shared/model.ts';
+import {
+  localModel,
+  OMLX_COMPACT_RESERVE_TOKENS,
+  OMLX_CONTEXT_WINDOW,
+  OMLX_MODEL,
+} from './shared/model.ts';
 
 /**
  * 创建长驻 Code-Mode 会话（外部事件驱动的大循环）：
- * 装配四层模块与可插拔特性（features），持续监听 `user.message` 事件并串行触发小循环推理，
+ * 装配四层模块、独立上下文压缩生产器与可插拔特性（features），持续监听 `user.message` 事件并串行触发小循环推理，
  * 调用方可在多轮交互结束后通过 `session.close()` 统一冲刷输出、释放沙箱并解绑全部订阅。
  */
 export async function createAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
@@ -28,12 +34,13 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
   const context = createCodeModeContext({ ...options, extraTools });
   const detachContext = context.attach(eventBus);
 
-  // 2. 消费层与生产层：组装沙箱执行消费者、可选展示消费者与单调步进生产器
+  // 2. 消费层与生产层：组装沙箱执行消费者（含 10 KiB 超长落盘）、主推理生产器与独立压缩生产器
   const runJsConsumer = new RunJsConsumer({
     cwd,
     emitter: eventBus,
     extraTools,
     observer: streamConsumer,
+    outputOffloadBytes: options.outputOffloadBytes,
   });
   const consumer: StreamConsumer = streamConsumer
     ? new CompositeStreamConsumer([streamConsumer, runJsConsumer])
@@ -45,6 +52,12 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     maxSteps,
     verbose,
   });
+  const compactor = options.compactor ?? new AiSdkCompactionProducer({ model: localModel });
+  const compaction = {
+    enabled: options.compaction?.enabled ?? true,
+    contextWindow: options.compaction?.contextWindow ?? OMLX_CONTEXT_WINDOW,
+    reserveTokens: options.compaction?.reserveTokens ?? OMLX_COMPACT_RESERVE_TOKENS,
+  };
 
   // 3. 挂载扩展特性、发射 session.started 初始元信息并启动大循环会话；异常时回滚已建资源
   let detachFeatures: (() => void) | undefined;
@@ -69,6 +82,8 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
       context,
       consumer,
       producer,
+      compactor,
+      compaction,
       onClose: () => {
         cleanupFeatures();
         detachContext();
