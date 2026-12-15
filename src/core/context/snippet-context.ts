@@ -238,7 +238,7 @@ function renderSnippets(snippets: readonly ContextSnippet[]): {
 }
 
 /** 将通用 BlockSnippet 格式化为带 XML 边界标签与可选属性的结构化文本块。 */
-function formatBlockSnippet(block: BlockSnippet): string {
+export function formatBlockSnippet(block: BlockSnippet): string {
   const attrPairs = Object.entries(block.attrs ?? {}).map(([k, v]) => `${k}="${escapeAttr(v)}"`);
   const openTag = attrPairs.length > 0 ? `<${block.tag} ${attrPairs.join(' ')}>` : `<${block.tag}>`;
   return `${openTag}\n${block.content}\n</${block.tag}>`;

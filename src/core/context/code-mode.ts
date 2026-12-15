@@ -1,14 +1,16 @@
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import type { AgentSessionOptions } from '../contract/agent.ts';
+import { FrozenPrefixContext } from './frozen-prefix-context.ts';
 import { SnippetContext } from './snippet-context.ts';
 
-/** 构造 Code-Mode（单工具 `run_js`）模式所需的事件驱动 SnippetContext。 */
-export function createCodeModeContext(options: AgentSessionOptions): SnippetContext {
-  return new SnippetContext({
+/** 构造 Code-Mode（单工具 `run_js`）模式所需的双视图上下文（逻辑视图 SnippetContext + 冻结前缀视图 FrozenPrefixContext）。 */
+export function createCodeModeContext(options: AgentSessionOptions): FrozenPrefixContext {
+  const logical = new SnippetContext({
     instructions: buildCodeModeSystemPrompt(options),
     tools: createRunJsToolSchema(),
   });
+  return new FrozenPrefixContext(logical);
 }
 
 /** 构造暴露给大模型的唯一工具 `run_js` 声明（仅含 Schema，不挂 execute，由消费层执行）。 */

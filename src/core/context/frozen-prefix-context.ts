@@ -1,0 +1,188 @@
+import type { ModelMessage } from 'ai';
+import type {
+  AgentContext,
+  BlockSnippet,
+  ContextSnippet,
+  EventSource,
+  InstructionSnippet,
+  StepMaterial,
+  Unsubscribe,
+} from '../contract/index.ts';
+import { formatBlockSnippet } from './snippet-context.ts';
+
+/**
+ * 冻结前缀上下文装饰器（物理缓存视图）：
+ * 包装任意逻辑态 AgentContext（如 SnippetContext），在第 0 轮拍板冻结系统前缀，
+ * 后续每轮对比第 n 轮与第 n+1 轮逻辑快照的 Snippet 级语义差异（added / updated / removed），
+ * 将破坏前缀的变更转为 `<context_update>` 用户消息追加到队尾，严格保持前缀 Append-Only 以保 KV Cache。
+ */
+export class FrozenPrefixContext implements AgentContext {
+  private readonly logical: AgentContext;
+  /** 首轮拍板冻结的顶层系统提示词（在 rebaseline() 前永不修改）。 */
+  private frozenInstructions: string | null = null;
+  /** 严格只追加（Append-Only）的消息时间线快照，确保历史前缀零击穿。 */
+  private frozenMessages: ModelMessage[] = [];
+  /** 上一轮（第 n 轮）已同步的逻辑 Snippet 快照，用于与第 n+1 轮做 O(N) 语义对比。 */
+  private lastLogicalById = new Map<string, ContextSnippet>();
+
+  /** 绑定底层负责维护“逻辑上应有状态”的 AgentContext 实例。 */
+  constructor(logical: AgentContext) {
+    this.logical = logical;
+  }
+
+  /** 将事件源订阅直接透传给底层逻辑视图，避免双份订阅造成状态分叉。 */
+  attach(source: EventSource): Unsubscribe {
+    return this.logical.attach(source);
+  }
+
+  /**
+   * 为第 step 轮生成 KV Cache 友好的不可变 StepMaterial：
+   * 首轮拍板建立冻结前缀；后续轮次对比逻辑快照差异并将变更以追加方式写入队尾。
+   */
+  async prepare(step: number): Promise<StepMaterial> {
+    const logicalMaterial = await this.logical.prepare(step);
+    const currentSnippets = this.logical.getSnippets();
+
+    if (this.frozenInstructions === null) {
+      this.captureBaseline(logicalMaterial, currentSnippets);
+    } else {
+      this.appendRoundDelta(currentSnippets);
+    }
+
+    return {
+      instructions: this.frozenInstructions!,
+      messages: [...this.frozenMessages],
+      tools: logicalMaterial.tools,
+    };
+  }
+
+  /** 返回底层逻辑视图的真实 Snippet[] 快照（供审计、持久化与压缩使用）。 */
+  getSnippets(): readonly ContextSnippet[] {
+    return this.logical.getSnippets();
+  }
+
+  /** 清空冻结缓存态，使下一轮 prepare() 基于最新逻辑视图重新拍板生成干净前缀（用于上下文压缩/重置）。 */
+  rebaseline(): void {
+    this.frozenInstructions = null;
+    this.frozenMessages = [];
+    this.lastLogicalById.clear();
+  }
+
+  /** 首轮拍板：冻结系统指令与初始消息基线，并记录第 0 轮逻辑快照。 */
+  private captureBaseline(material: StepMaterial, snippets: readonly ContextSnippet[]): void {
+    this.frozenInstructions = material.instructions;
+    this.frozenMessages = [...material.messages];
+    this.lastLogicalById = new Map(snippets.map((snippet) => [snippet.id, snippet]));
+  }
+
+  /**
+   * 对比第 n 轮与第 n+1 轮逻辑快照，按三阶段严格顺序追加到冻结队尾：
+   * 1) 本轮新封箱的 TurnSnippet（保证 [assistant, tool] 成对落地）；
+   * 2) 已冻结前缀或旧块的变更/删除以及新增 instruction 块（打包为单条 <context_update> 用户消息）；
+   * 3) 正常新增的 timeline BlockSnippet 与 MessageSnippet。
+   */
+  private appendRoundDelta(currentSnippets: readonly ContextSnippet[]): void {
+    const currentById = new Map(currentSnippets.map((snippet) => [snippet.id, snippet]));
+
+    // 阶段 1：先追加新封箱的 TurnSnippet，确保工具回复严格紧随对应 assistant 之后
+    for (const snippet of currentSnippets) {
+      if (snippet.kind !== 'turn' || this.lastLogicalById.has(snippet.id)) continue;
+      this.frozenMessages.push(...snippet.assistantMessages);
+      if (snippet.toolResults.length > 0) {
+        this.frozenMessages.push({ role: 'tool', content: [...snippet.toolResults] });
+      }
+    }
+
+    // 阶段 2：收集全部会破坏前缀的语义 diff（旧项更新/删除 + 冻结后新增的 instruction 项）
+    const diffBlocks = collectPrefixDiffs(this.lastLogicalById, currentSnippets, currentById);
+    if (diffBlocks.length > 0) {
+      this.frozenMessages.push({ role: 'user', content: diffBlocks.join('\n\n') });
+    }
+
+    // 阶段 3：追加新产生的 timeline 语义块与新用户消息（天然位于队尾，无需外包 diff 标签）
+    for (const snippet of currentSnippets) {
+      if (this.lastLogicalById.has(snippet.id) || snippet.slot !== 'timeline') continue;
+      if (snippet.kind === 'block') {
+        this.frozenMessages.push({ role: 'user', content: formatBlockSnippet(snippet) });
+      } else if (snippet.kind === 'message') {
+        this.frozenMessages.push(...snippet.messages);
+      }
+    }
+
+    this.lastLogicalById = currentById;
+  }
+}
+
+/** 对比第 n 轮与第 n+1 轮逻辑视图，生成全部前缀变更对应的 `<context_update>` 文本块列表。 */
+function collectPrefixDiffs(
+  previousById: ReadonlyMap<string, ContextSnippet>,
+  currentSnippets: readonly ContextSnippet[],
+  currentById: ReadonlyMap<string, ContextSnippet>
+): string[] {
+  const diffs: string[] = [];
+
+  // 检查上一轮已存在的 Snippet 是否被删除或原地修改
+  for (const [id, prev] of previousById) {
+    const next = currentById.get(id);
+    if (!next) {
+      if (prev.kind === 'instruction' || prev.kind === 'block') {
+        diffs.push(formatRemovedDiff(prev));
+      }
+      continue;
+    }
+
+    if ((next.kind === 'instruction' || next.kind === 'block') && !isSameContextBlock(prev, next)) {
+      diffs.push(formatUpsertDiff('updated', next));
+    }
+  }
+
+  // 检查冻结之后才新增到 instruction 槽位的 Snippet（不能改写 system 前缀，转为队尾增量追加）
+  for (const snippet of currentSnippets) {
+    if (previousById.has(snippet.id) || snippet.slot !== 'instruction') continue;
+    if (snippet.kind === 'instruction' || snippet.kind === 'block') {
+      diffs.push(formatUpsertDiff('added', snippet));
+    }
+  }
+
+  return diffs;
+}
+
+/** 判断两个同 ID 的指令或语义块在渲染语义上是否完全一致（一致时跳过 diff 避免冗余 Token）。 */
+function isSameContextBlock(prev: ContextSnippet, next: InstructionSnippet | BlockSnippet): boolean {
+  if (prev.kind !== next.kind || prev.slot !== next.slot) return false;
+  if (prev.kind === 'instruction' && next.kind === 'instruction') {
+    return prev.content === next.content;
+  }
+  if (prev.kind === 'block' && next.kind === 'block') {
+    if (prev.tag !== next.tag || prev.content !== next.content) return false;
+    return isSameRecord(prev.attrs, next.attrs);
+  }
+  return false;
+}
+
+/** 比较两个可选字符串键值对映射是否逐项相等。 */
+function isSameRecord(
+  a: Record<string, string> | undefined,
+  b: Record<string, string> | undefined
+): boolean {
+  const keysA = Object.keys(a ?? {});
+  const keysB = Object.keys(b ?? {});
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => a?.[key] === b?.[key]);
+}
+
+/** 格式化新增或原地更新的语义块 diff 文本。 */
+function formatUpsertDiff(
+  action: 'added' | 'updated',
+  snippet: InstructionSnippet | BlockSnippet
+): string {
+  const tag = snippet.kind === 'instruction' ? 'instruction' : snippet.tag;
+  const body = snippet.kind === 'instruction' ? snippet.content : formatBlockSnippet(snippet);
+  return `<context_update action="${action}" id="${snippet.id}" tag="${tag}">\n${body}\n</context_update>`;
+}
+
+/** 格式化已卸载/删除的语义块 diff 文本，明确提示模型忽略先前对应 ID 的旧指令。 */
+function formatRemovedDiff(snippet: InstructionSnippet | BlockSnippet): string {
+  const tag = snippet.kind === 'instruction' ? 'instruction' : snippet.tag;
+  return `<context_update action="removed" id="${snippet.id}" tag="${tag}">\nThe earlier block "${snippet.id}" has been removed and is no longer active. Ignore it from now on.\n</context_update>`;
+}

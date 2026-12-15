@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { FrozenPrefixContext } from '../src/core/context/frozen-prefix-context.ts';
 import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type { AgentEvent } from '../src/core/contract/event.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
@@ -264,4 +265,144 @@ test('attachFeatures detaches in LIFO order and rolls back on partial attach fai
     /attach boom/
   );
   assert.deepEqual(events, ['rollback:f1']);
+});
+
+test('FrozenPrefixContext freezes system prefix and appends semantic diffs for instruction/block changes until rebaseline', async () => {
+  const bus = new InMemoryEventBus();
+  const logical = new SnippetContext({
+    instructions: 'Base v1.',
+    tools: {},
+  });
+  const frozen = new FrozenPrefixContext(logical);
+  const detach = frozen.attach(bus);
+
+  // 第 0 轮：建立基线（含静态 rule:style 与用户消息）
+  await bus.emit({
+    type: 'snippet.upserted',
+    source: 'feature',
+    timestamp: 1,
+    payload: {
+      id: 'rule:style',
+      slot: 'instruction',
+      tag: 'rule',
+      attrs: { name: 'style' },
+      content: 'Style v1',
+    },
+  });
+  await bus.emit({
+    type: 'user.message',
+    source: 'user',
+    timestamp: 2,
+    payload: { messages: [{ role: 'user', content: 'round 0' }] },
+  });
+
+  const mat0 = await frozen.prepare(0);
+  assert.match(mat0.instructions, /Base v1\./);
+  assert.match(mat0.instructions, /Style v1/);
+  assert.equal(mat0.messages.length, 1);
+
+  // 第 0 轮期间：修改已有 instruction 块 + 新增 instruction 块 + 完成 Turn 0
+  await bus.emit({
+    type: 'snippet.upserted',
+    source: 'feature',
+    timestamp: 3,
+    payload: {
+      id: 'rule:style',
+      slot: 'instruction',
+      tag: 'rule',
+      attrs: { name: 'style' },
+      content: 'Style v2 updated',
+    },
+  });
+  await bus.emit({
+    type: 'snippet.upserted',
+    source: 'feature',
+    timestamp: 4,
+    payload: {
+      id: 'rule:security',
+      slot: 'instruction',
+      tag: 'rule',
+      content: 'Never leak secrets.',
+    },
+  });
+  await bus.emit({
+    type: 'model.step.completed',
+    source: 'producer',
+    step: 0,
+    timestamp: 5,
+    payload: {
+      responseMessages: [{ role: 'assistant', content: 'done step 0' }],
+      finishReason: 'tool-calls',
+      text: 'done step 0',
+      usage: {
+        inputTokens: 10,
+        inputTokenDetails: { noCacheTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        outputTokens: 3,
+        outputTokenDetails: { textTokens: 3, reasoningTokens: 0 },
+        totalTokens: 13,
+      },
+      toolCallNames: ['run_js'],
+    },
+  });
+
+  // 第 1 轮：instructions 严格冻结一字不变；turn:0 先落地，随后紧跟单条 <context_update> diff
+  const mat1 = await frozen.prepare(1);
+  assert.equal(mat1.instructions, mat0.instructions);
+  assert.deepEqual(mat1.messages.slice(0, 1), mat0.messages);
+  assert.deepEqual(
+    mat1.messages.map((m) => m.role),
+    ['user', 'assistant', 'user']
+  );
+  const diff1 = String(mat1.messages[2]?.content);
+  assert.match(diff1, /<context_update action="updated" id="rule:style" tag="rule">[\s\S]*Style v2 updated/);
+  assert.match(diff1, /<context_update action="added" id="rule:security" tag="rule">[\s\S]*Never leak secrets\./);
+
+  // 第 2 轮无变更（重复发相同内容）：应零新增消息，避免浪费 Token
+  await bus.emit({
+    type: 'snippet.upserted',
+    source: 'feature',
+    timestamp: 6,
+    payload: {
+      id: 'rule:style',
+      slot: 'instruction',
+      tag: 'rule',
+      attrs: { name: 'style' },
+      content: 'Style v2 updated',
+    },
+  });
+  const mat2 = await frozen.prepare(2);
+  assert.equal(mat2.instructions, mat0.instructions);
+  assert.deepEqual(mat2.messages, mat1.messages);
+
+  // 第 3 轮删除 rule:security：冻结前缀仍然纹丝不动，尾端追加 removed diff，但逻辑视图已彻底移除
+  await bus.emit({
+    type: 'snippet.removed',
+    source: 'feature',
+    timestamp: 7,
+    payload: { id: 'rule:security' },
+  });
+  const mat3 = await frozen.prepare(3);
+  assert.equal(mat3.instructions, mat0.instructions);
+  assert.deepEqual(mat3.messages.slice(0, mat2.messages.length), mat2.messages);
+  assert.match(
+    String(mat3.messages.at(-1)?.content),
+    /<context_update action="removed" id="rule:security" tag="rule">/
+  );
+  assert.equal(
+    frozen.getSnippets().some((s) => s.id === 'rule:security'),
+    false
+  );
+
+  // 调用 rebaseline() 压实重算：所有历史 diff 被合并压平，新前缀精确等于当前逻辑视图
+  frozen.rebaseline();
+  const mat4 = await frozen.prepare(4);
+  assert.match(mat4.instructions, /Style v2 updated/);
+  assert.doesNotMatch(mat4.instructions, /Style v1/);
+  assert.doesNotMatch(mat4.instructions, /Never leak secrets/);
+  assert.deepEqual(
+    mat4.messages.map((m) => m.role),
+    ['user', 'assistant']
+  );
+
+  detach();
 });

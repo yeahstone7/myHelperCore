@@ -446,8 +446,9 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
   const deactivateCode = 'return await tools.call("skill__deactivate", { name: "security-audit" })';
   let round = 0;
   let round0SystemText = '';
+  let round1PromptPrefixJson = '';
 
-  // 验证 3 轮闭环：第 0 轮仅见预装 Skill 与轻量目录 -> 激活后第 1 轮见正文且系统前缀不变 -> 卸载后第 2 轮正文移出上下文
+  // 验证 3 轮闭环：第 0 轮仅见预装 Skill 与目录 -> 第 1 轮激活追加正文且前缀不变 -> 第 2 轮卸载保前缀缓存并在队尾追加 removed diff
   t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     const step = round++;
     const sysText = String(request.prompt[0]?.content ?? '');
@@ -460,6 +461,7 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
       assert.doesNotMatch(sysText, /SECRET_AUDIT_CHECKLIST/);
     } else if (step === 1) {
       assert.equal(sysText, round0SystemText);
+      round1PromptPrefixJson = JSON.stringify(request.prompt);
       const lastContent = request.prompt.at(-1)?.content;
       const lastText = Array.isArray(lastContent)
         ? lastContent.map((part) => ('text' in part ? part.text : '')).join('')
@@ -468,7 +470,14 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
       assert.match(lastText, /SECRET_AUDIT_CHECKLIST/);
     } else {
       assert.equal(sysText, round0SystemText);
-      assert.doesNotMatch(JSON.stringify(request.prompt), /SECRET_AUDIT_CHECKLIST/);
+      // 冻结前缀必须 100% 保持第 1 轮的全部前置消息不变（零 KV Cache 击穿），仅在尾端追加 removed 语义 diff
+      const round1Len = (JSON.parse(round1PromptPrefixJson) as unknown[]).length;
+      assert.equal(JSON.stringify(request.prompt.slice(0, round1Len)), round1PromptPrefixJson);
+      const tailContent = request.prompt.at(-1)?.content;
+      const tailText = Array.isArray(tailContent)
+        ? tailContent.map((part) => ('text' in part ? part.text : '')).join('')
+        : String(tailContent ?? '');
+      assert.match(tailText, /<context_update action="removed" id="skill:security-audit" tag="skill">/);
     }
 
     const parts: StreamPart[] =

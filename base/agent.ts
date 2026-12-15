@@ -2,6 +2,7 @@ import { jsonSchema, tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { CompositeStreamConsumer } from '../src/core/consumer/composite.ts';
 import { ToolCallConsumer } from '../src/core/consumer/tool-call.ts';
+import { FrozenPrefixContext } from '../src/core/context/frozen-prefix-context.ts';
 import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type {
   AgentRunResult,
@@ -93,12 +94,13 @@ export async function runBaseAgent(options: RunAgentOptions): Promise<AgentRunRe
   }
 }
 
-/** 构造 4 工具对照组的原材料上下文（系统提示词与 4 工具 + 领域工具 Schema）。 */
-function createBaseContext(options: AgentSessionOptions): SnippetContext {
-  return new SnippetContext({
+/** 构造 4 工具对照组的双视图上下文（逻辑视图 + 冻结前缀缓存视图）。 */
+function createBaseContext(options: AgentSessionOptions): FrozenPrefixContext {
+  const logical = new SnippetContext({
     instructions: buildBaseSystemPrompt(options),
     tools: createBaseToolSchemas(options.extraTools ?? []),
   });
+  return new FrozenPrefixContext(logical);
 }
 
 /** 拼装 4 工具对照组的系统提示词：说明 read/write/edit/bash 及并发与验证约束。 */

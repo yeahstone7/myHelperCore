@@ -23,9 +23,10 @@ src/
 │   │   ├── type/event.ts         # EventBus 构造配置
 │   │   ├── schema.ts             # 全量领域事件 Zod Schema 与 validateAgentEvent
 │   │   └── bus.ts                # InMemoryEventBus（await emit 同步屏障 + 事件历史）
-│   ├── context/                  # 【原材料层】主动订阅事件源，聚合 Snippet[] 并投影渲染
+│   ├── context/                  # 【原材料层】逻辑视图 + 冻结前缀视图（严格保 KV Cache）
 │   │   ├── type/context.ts       # SnippetContext 构造配置
-│   │   ├── snippet-context.ts    # SnippetContext（Instruction/Message/Turn/Block Snippet 聚合）
+│   │   ├── snippet-context.ts    # SnippetContext（逻辑视图：按事件聚合真实 Snippet[]）
+│   │   ├── frozen-prefix-context.ts # FrozenPrefixContext（冻结前缀装饰器：跨轮语义 Diff 尾端追加 + rebaseline）
 │   │   └── code-mode.ts          # Code-Mode 系统提示词与 run_js Schema
 │   ├── producer/                 # 【生产层】单次 ReAct 小循环、单步流式推理与事件发射
 │   │   ├── type/producer.ts      # 具体实现的配置与内部运行态类型

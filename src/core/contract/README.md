@@ -102,6 +102,6 @@ sequenceDiagram
 
 ### 3.1 事件源与 `Snippet` 不变式
 - **同步屏障**：`EventEmitter.emit(event)` 必须先经 Schema 校验，再按注册顺序依次 `await` 全部监听器完成后返回，避免下一轮 `prepare()` 读到陈旧状态。
-- **KV Cache 前缀保护**：`ContextSnippet` 通过 `slot: 'instruction' | 'timeline'` 划分稳定前缀与追加时间线。会话启动前注入的静态 `BlockSnippet` 写入 `instruction` 槽位；对话中途动态注入的 `BlockSnippet` 写入 `timeline` 槽位且落在该步 `TurnSnippet` 之后，避免击穿已有前缀缓存。
+- **KV Cache 前缀冻结与语义 Diff**：原材料层由**逻辑视图（`SnippetContext`）**与**冻结前缀视图（`FrozenPrefixContext` 装饰器）**双视图协作。`SnippetContext` 维护真实逻辑状态；`FrozenPrefixContext` 在首轮冻结 `instructions` 并在后续轮次严格 Append-Only——对比第 $n$ 与 $n+1$ 轮逻辑快照，若已冻结的前缀或旧块发生更新/删除，不动历史前缀而将 Snippet 级语义 diff（`<context_update>`）追加到队尾作为用户消息，并预留 `rebaseline()` 供未来压缩时一次性压实重算。
 - **Turn 原子性**：单轮 `assistantMessages` 与对应 `toolResults` 强制绑定在同一个 `TurnSnippet` 中，未来做压缩或裁剪时不可拆散。
 - **消费层无回拉后门**：`StreamConsumer` 不再暴露 `drainToolResults()`；工具完成后统一发射 `tool.completed`，并行工具通过 `settleStep(step)` 保证按触发顺序发完后再结束本轮。
