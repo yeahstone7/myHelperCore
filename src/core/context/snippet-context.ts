@@ -24,13 +24,13 @@ import type { SnippetContextOptions } from './type/context.ts';
  */
 export class SnippetContext implements AgentContext {
   private readonly tools: ToolSet;
-  /** 有序上下文基本单元集合：所有领域事件最终均投影落盘在此处。 */
-  private readonly snippets: ContextSnippet[] = [];
+  /** 有序上下文基本单元映射（原生 Map 保留插入顺序且按 id 覆盖/删除均为 O(1)）。 */
+  private readonly snippets = new Map<string, ContextSnippet>();
   /** 按轮次暂存本步已落定的工具结果，待 model.step.completed 到达时封箱成原子 TurnSnippet。 */
   private readonly pendingToolResults = new Map<number, ToolResultPart[]>();
-  /** 暂存步内动态注入的 timeline 槽位 BlockSnippet，等本步 TurnSnippet 封箱后紧随追加以保护 KV Cache。 */
-  private readonly pendingAfterTurn: ContextSnippet[] = [];
-  /** 当前正在执行中的推理轮次编号（prepare 置位，model.step.completed 复位）。 */
+  /** 暂存步内动态注入的 timeline 片段，等本步 TurnSnippet 封箱后按原序紧随追加以保护 KV Cache。 */
+  private readonly pendingAfterTurn = new Map<string, ContextSnippet>();
+  /** 当前正在执行中的推理轮次编号（beginStep/prepare 置位，model.step.completed 复位）。 */
   private inFlightStep: number | null = null;
   private detachCurrent?: Unsubscribe;
   private messageSeq = 0;
@@ -38,7 +38,7 @@ export class SnippetContext implements AgentContext {
   /** 初始化上下文聚合器，将核心系统指令写入基础 InstructionSnippet。 */
   constructor(options: SnippetContextOptions) {
     this.tools = options.tools;
-    this.snippets.push({
+    this.snippets.set('instruction:base', {
       id: 'instruction:base',
       kind: 'instruction',
       slot: 'instruction',
@@ -77,10 +77,10 @@ export class SnippetContext implements AgentContext {
     this.inFlightStep = step;
   }
 
-  /** 为第 step 轮将当前 Snippet[] 投影渲染为不可变的 StepMaterial 快照。 */
+  /** 为第 step 轮将当前 Snippet 集合投影渲染为不可变的 StepMaterial 快照。 */
   prepare(step: number): StepMaterial {
     this.beginStep(step);
-    const { instructions, messages } = renderSnippets(this.snippets);
+    const { instructions, messages } = renderSnippets(this.snippets.values());
 
     return {
       instructions,
@@ -91,17 +91,17 @@ export class SnippetContext implements AgentContext {
 
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于外部审计与持久化。 */
   getSnippets(): readonly ContextSnippet[] {
-    return [...this.snippets];
+    return [...this.snippets.values()];
   }
 
   /** 返回当前 timeline 槽位投影后的 ModelMessage 数组快照，便于测试与续聊读取。 */
   getMessages(): ModelMessage[] {
-    return renderSnippets(this.snippets).messages;
+    return renderSnippets(this.snippets.values()).messages;
   }
 
   /** 处理 session.started 事件：原地更新 instruction:base，保证事件回放可幂等恢复原始系统指令。 */
   private onSessionStarted(event: SessionStartedEvent): void {
-    this.upsertSnippet({
+    this.snippets.set('instruction:base', {
       id: 'instruction:base',
       kind: 'instruction',
       slot: 'instruction',
@@ -123,10 +123,10 @@ export class SnippetContext implements AgentContext {
     };
 
     if (this.inFlightStep !== null) {
-      this.pendingAfterTurn.push(snippet);
+      this.pendingAfterTurn.set(snippet.id, snippet);
       return;
     }
-    this.snippets.push(snippet);
+    this.snippets.set(snippet.id, snippet);
   }
 
   /** 处理 tool.completed 事件：按轮次暂存工具结果分片，等待同轮模型回复到达后原子封箱。 */
@@ -151,12 +151,13 @@ export class SnippetContext implements AgentContext {
       createdAt: event.timestamp,
       source: event.source,
     };
-    this.upsertSnippet(turn);
+    this.snippets.set(turn.id, turn);
 
-    // 将本步执行期间动态注入的 timeline 语义块紧随 TurnSnippet 之后写入，保持时间线有序且不破坏前缀缓存
-    while (this.pendingAfterTurn.length > 0) {
-      this.upsertSnippet(this.pendingAfterTurn.shift()!);
+    // 将本步执行期间动态注入的 timeline 片段紧随 TurnSnippet 之后写入，保持时间线有序且不破坏前缀缓存
+    for (const pending of this.pendingAfterTurn.values()) {
+      this.snippets.set(pending.id, pending);
     }
+    this.pendingAfterTurn.clear();
     this.inFlightStep = null;
   }
 
@@ -175,21 +176,16 @@ export class SnippetContext implements AgentContext {
     };
 
     if (slot === 'timeline' && this.inFlightStep !== null) {
-      replaceById(this.pendingAfterTurn, snippet);
+      this.pendingAfterTurn.set(snippet.id, snippet);
       return;
     }
-    this.upsertSnippet(snippet);
+    this.snippets.set(snippet.id, snippet);
   }
 
-  /** 处理 snippet.removed 事件：从已聚合列表与步内暂存列表中同步移除指定 ID 的 Snippet。 */
+  /** 处理 snippet.removed 事件：从已聚合集合与步内暂存区中同步 O(1) 移除指定 ID 的 Snippet。 */
   private onSnippetRemoved(event: SnippetRemovedEvent): void {
-    removeById(this.snippets, event.payload.id);
-    removeById(this.pendingAfterTurn, event.payload.id);
-  }
-
-  /** 按 Snippet ID 原地更新或追加，避免同 ID 片段或重放轮次产生重复项。 */
-  private upsertSnippet(snippet: ContextSnippet): void {
-    replaceById(this.snippets, snippet);
+    this.snippets.delete(event.payload.id);
+    this.pendingAfterTurn.delete(event.payload.id);
   }
 }
 
@@ -202,7 +198,7 @@ export function normalizePromptInput(input: AgentPromptInput): ModelMessage[] {
 }
 
 /** 将 Snippet 集合按 instruction / timeline 两个槽位投影渲染为系统指令文本与消息序列。 */
-function renderSnippets(snippets: readonly ContextSnippet[]): {
+function renderSnippets(snippets: Iterable<ContextSnippet>): {
   instructions: string;
   messages: ModelMessage[];
 } {
@@ -257,22 +253,4 @@ export function formatBlockSnippet(block: BlockSnippet): string {
 /** 转义 XML 属性值中的双引号与换行，防止破坏标签边界结构。 */
 function escapeAttr(value: string): string {
   return value.replace(/"/g, '&quot;').replace(/\r?\n/g, ' ');
-}
-
-/** 在数组中按 ID 原地覆盖已有 Snippet，不存在时追加到末尾。 */
-function replaceById(list: ContextSnippet[], snippet: ContextSnippet): void {
-  const idx = list.findIndex((item) => item.id === snippet.id);
-  if (idx >= 0) {
-    list[idx] = snippet;
-  } else {
-    list.push(snippet);
-  }
-}
-
-/** 从数组中移除指定 ID 的 Snippet。 */
-function removeById(list: ContextSnippet[], id: string): void {
-  const idx = list.findIndex((item) => item.id === id);
-  if (idx >= 0) {
-    list.splice(idx, 1);
-  }
 }
