@@ -123,7 +123,7 @@ export class SnippetContext implements AgentContext {
     };
 
     if (this.inFlightStep !== null) {
-      replaceById(this.pendingAfterTurn, snippet);
+      this.pendingAfterTurn.push(snippet);
       return;
     }
     this.snippets.push(snippet);
