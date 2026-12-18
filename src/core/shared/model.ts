@@ -21,11 +21,21 @@ export const OMLX_COMPACT_RESERVE_TOKENS = parsePositiveInt(
   process.env.OMLX_COMPACT_RESERVE_TOKENS,
   16_384
 );
+/** 可选：单步最大输出 Token 上限（含推理 Token），通过 OMLX_MAX_OUTPUT_TOKENS 环境变量配置。 */
+export const OMLX_MAX_OUTPUT_TOKENS = parseOptionalPositiveInt(
+  process.env.OMLX_MAX_OUTPUT_TOKENS
+);
 
 /** 解析环境变量中的正整数配置，缺失或非法时回退默认值。 */
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   const parsed = raw !== undefined ? Number(raw) : Number.NaN;
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** 解析可选的正整数环境变量，未配置或非法时返回 undefined。 */
+function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
+  const parsed = raw !== undefined ? Number(raw) : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /** OpenAI 兼容模型客户端（默认连接 .env 中的 oMLX 服务），并注入推理强度参数。 */

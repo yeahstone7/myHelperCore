@@ -1,5 +1,5 @@
-import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -14,16 +14,21 @@ import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.t
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
 
 /**
- * CLI 主入口：解析命令行参数、校验工作区并自动加载 skills/；
- * 传入任务文本时执行单次大循环后退出，未传任务文本时启动长驻 AgentSession 交互式大循环。
+ * CLI 主入口：解析命令行参数、校验工作区并按需加载 skills/；
+ * 传入任务文本或 `--prompt-file` 时执行单次大循环后退出，否则启动长驻 AgentSession 交互式大循环。
  * 主流程：parseArgs -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop -> session.close()。
  */
 async function main() {
-  // 解析命令行选项（--cwd / --skills / --verbose / -h）与可选任务文本
+  // 解析命令行选项（--cwd / --skills / --no-skills / --max-steps / --prompt-file / --log-dir / --result-json / --verbose / -h）
   const { values, positionals } = parseArgs({
     options: {
       cwd: { type: 'string', default: '.' },
       skills: { type: 'string' },
+      'no-skills': { type: 'boolean', default: false },
+      'max-steps': { type: 'string' },
+      'prompt-file': { type: 'string' },
+      'log-dir': { type: 'string' },
+      'result-json': { type: 'string' },
       verbose: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h' },
     },
@@ -31,19 +36,29 @@ async function main() {
   });
 
   if (values.help) {
-    console.log('npm run agent -- [--cwd=DIR] [--skills=DIR] [--verbose] ["your task"]');
+    console.log(
+      'npm run agent -- [--cwd=DIR] [--skills=DIR | --no-skills] [--max-steps=N] [--prompt-file=FILE] [--log-dir=DIR] [--result-json=FILE] [--verbose] ["your task"]'
+    );
     console.log('Omit the task to start an interactive multi-turn session (type /exit or Ctrl+D to quit).');
     console.log('Runs local file tools and shell commands with your permissions. Use a trusted workspace.');
     return;
   }
 
-  // 归一化工作区路径、校验目录存在并加载内置与工作区 skills/ 目录
+  // 归一化工作区路径、校验目录存在并加载可选 skills/ 目录
   const cwd = resolve(values.cwd);
   if (!(await stat(cwd)).isDirectory()) throw new Error('Expected a workspace directory');
 
-  const skillDirs = values.skills ? [resolve(values.skills)] : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
-  const skills = await loadSkillsFromDirs(skillDirs);
-  const logger = createJsonlLoggerFeature({ cwd });
+  const maxSteps = parseMaxSteps(values['max-steps']);
+  const skillDirs = values['no-skills']
+    ? []
+    : values.skills
+      ? [resolve(values.skills)]
+      : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
+  const skills = skillDirs.length > 0 ? await loadSkillsFromDirs(skillDirs) : [];
+  const logger = createJsonlLoggerFeature({
+    cwd,
+    ...(values['log-dir'] ? { logDir: resolve(values['log-dir']) } : {}),
+  });
   const checklist = createChecklistFeature({
     onChange: printCliChecklistUpdate,
   });
@@ -53,13 +68,26 @@ async function main() {
   const consumer = new ConsoleStreamConsumer();
   const sessionOptions: AgentSessionOptions = {
     cwd,
+    maxSteps,
     verbose: values.verbose,
     streamConsumer: consumer,
     features,
   };
 
-  if (positionals.length > 0) {
-    await runOneShot(sessionOptions, consumer, positionals.join(' '), logger.filePath);
+  const oneShotPrompt = values['prompt-file']
+    ? await readFile(resolve(values['prompt-file']), 'utf8')
+    : positionals.length > 0
+      ? positionals.join(' ')
+      : null;
+
+  if (oneShotPrompt !== null) {
+    await runOneShot(
+      sessionOptions,
+      consumer,
+      oneShotPrompt,
+      logger.filePath,
+      values['result-json'] ? resolve(values['result-json']) : undefined
+    );
   } else {
     await runInteractiveLoop(
       sessionOptions,
@@ -75,13 +103,23 @@ async function runOneShot(
   options: AgentSessionOptions,
   consumer: ConsoleStreamConsumer,
   prompt: string,
-  logFilePath: string
+  logFilePath: string,
+  resultJsonPath?: string
 ): Promise<void> {
   const session = await createAgentSession(options);
   try {
     const run = await session.send({ prompt });
+    await session.whenIdle();
     printRunOutputAndStats(run, consumer);
     console.error(`[myHelper] log: ${logFilePath}`);
+    if (resultJsonPath) {
+      await mkdir(dirname(resultJsonPath), { recursive: true });
+      await writeFile(
+        resultJsonPath,
+        JSON.stringify({ ...run, logFilePath }, null, 2) + '\n',
+        'utf8'
+      );
+    }
     if (run.finalFinishReason !== 'stop') process.exitCode = 1;
   } finally {
     await session.close();
@@ -149,6 +187,16 @@ async function runInteractiveLoop(
     rl.close();
     await session.close();
   }
+}
+
+/** 校验并解析 `--max-steps` 正整数参数，未指定时默认 40。 */
+function parseMaxSteps(raw: string | undefined): number {
+  if (raw === undefined) return 40;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid --max-steps value: ${raw}`);
+  }
+  return parsed;
 }
 
 /** 补打未被流式输出的最终正文（走 stdout），并将本轮大循环统计摘要写入 stderr。 */

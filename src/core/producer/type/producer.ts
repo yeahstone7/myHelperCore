@@ -9,6 +9,8 @@ export interface AgentProducerOptions {
   cwd: string;
   /** 允许的最大 LLM 推理轮次，默认 40。 */
   maxSteps?: number;
+  /** 可选：单步最大输出 Token 上限（含推理链路与正文）。 */
+  maxOutputTokens?: number;
   /** 是否在每轮结束后向 stderr 打印耗时与 Token 进度日志。 */
   verbose?: boolean;
   /** 可选：verbose 日志行首前缀（如 'step' 或 'base step'），默认 'step'。 */

@@ -17,6 +17,7 @@ import {
   localModel,
   OMLX_COMPACT_RESERVE_TOKENS,
   OMLX_CONTEXT_WINDOW,
+  OMLX_MAX_OUTPUT_TOKENS,
   OMLX_MODEL,
 } from './shared/model.ts';
 
@@ -50,6 +51,7 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     modelName: OMLX_MODEL,
     cwd,
     maxSteps,
+    maxOutputTokens: OMLX_MAX_OUTPUT_TOKENS,
     verbose,
   });
   const compactor = options.compactor ?? new AiSdkCompactionProducer({ model: localModel });

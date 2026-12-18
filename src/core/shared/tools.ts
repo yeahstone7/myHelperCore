@@ -239,12 +239,11 @@ export async function execBash(
   const start = performance.now();
 
   return new Promise<BashResult>((resolve) => {
-    // 按环境变量白名单与独立进程组拉起 bash
-    const { PATH, HOME, TMPDIR, LANG, LC_ALL, TZ } = process.env;
+    // 按环境变量白名单与独立进程组拉起 bash（放行常见工具链变量，屏蔽宿主密钥与任意私有变量）
     const group = !!options.signal && process.platform !== 'win32';
     const child = spawn('/bin/bash', [options.cleanEnv ? '-c' : '-lc', input.command], {
       cwd,
-      env: options.cleanEnv ? { PATH, HOME, TMPDIR, LANG, LC_ALL, TZ } : process.env,
+      env: options.cleanEnv ? pickCleanBashEnv(process.env) : process.env,
       detached: group,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -325,4 +324,45 @@ export async function execBash(
       });
     });
   });
+}
+
+// cleanEnv 模式放行的无敏感工具链与基础运行环境变量白名单
+const CLEAN_BASH_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'USER',
+  'SHELL',
+  'TERM',
+  'DEBIAN_FRONTEND',
+  'VIRTUAL_ENV',
+  'PYTHONPATH',
+  'PYTHONUNBUFFERED',
+  'UV_CACHE_DIR',
+  'BUN_INSTALL',
+  'NODE_PATH',
+  'NODE_ENV',
+  'NPM_CONFIG_CACHE',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'GOPATH',
+  'GOMODCACHE',
+  'CC',
+  'CXX',
+  'CFLAGS',
+  'CXXFLAGS',
+  'LDFLAGS',
+  'PKG_CONFIG_PATH',
+] as const;
+
+/** 按白名单过滤宿主环境变量，在保障沙箱不泄漏密钥与私有变量的同时兼容容器内多语言工具链。 */
+function pickCleanBashEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const key of CLEAN_BASH_ENV_KEYS) {
+    if (source[key] !== undefined) clean[key] = source[key];
+  }
+  return clean;
 }

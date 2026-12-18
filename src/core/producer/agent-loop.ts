@@ -21,6 +21,7 @@ export class AiSdkAgentProducer implements AgentProducer {
   private readonly modelName: string;
   private readonly cwd: string;
   private readonly maxSteps: number;
+  private readonly maxOutputTokens?: number;
   private readonly verbose: boolean;
   private readonly logPrefix: string;
   /** 每次生产启动时用于拷贝初始化的底层原语计数键模板。 */
@@ -36,6 +37,7 @@ export class AiSdkAgentProducer implements AgentProducer {
     this.modelName = options.modelName;
     this.cwd = options.cwd;
     this.maxSteps = options.maxSteps ?? 40;
+    this.maxOutputTokens = options.maxOutputTokens;
     this.verbose = options.verbose ?? false;
     this.logPrefix = options.logPrefix ?? 'step';
     this.initialInnerHelperCalls = options.initialInnerHelperCalls ?? {
@@ -189,6 +191,7 @@ export class AiSdkAgentProducer implements AgentProducer {
       instructions: material.instructions,
       messages: material.messages,
       tools: material.tools,
+      ...(this.maxOutputTokens ? { maxOutputTokens: this.maxOutputTokens } : {}),
       ...(signal ? { abortSignal: signal } : {}),
       onChunk: ({ chunk }) => consumer.consume(chunk),
       onError: ({ error }) => {
