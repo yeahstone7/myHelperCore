@@ -59,7 +59,12 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       };
     }
 
-    const generated = await this.generateSummary(context, collapsible, options.focus);
+    const generated = await this.generateSummary(
+      context,
+      collapsible,
+      options.focus,
+      options.signal
+    );
     const removedSnippetIds = collapsible.map((s) => s.id);
 
     await eventBus.emit({
@@ -94,8 +99,11 @@ export class AiSdkCompactionProducer implements CompactionProducer {
   private async generateSummary(
     context: AgentContext,
     collapsible: readonly ContextSnippet[],
-    focus?: string
+    focus?: string,
+    signal?: AbortSignal
   ): Promise<SummaryGenerationResult> {
+    signal?.throwIfAborted();
+
     // 路径 1：Cache-Safe Fork（复用完全一致的 instructions + tools + 历史前缀，尾部追加摘要指令）
     try {
       const material = context.snapshotMaterial
@@ -107,14 +115,20 @@ export class AiSdkCompactionProducer implements CompactionProducer {
         messages: [...material.messages, { role: 'user', content: buildForkCompactPrompt(focus) }],
         tools: material.tools,
         toolChoice: 'none',
+        ...(signal ? { abortSignal: signal } : {}),
       });
       const summary = result.text.trim();
       if (summary) {
         return { summary, strategy: 'fork', usage: result.usage };
       }
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw error;
+      }
       // Fork 可能因上下文已超硬上限或后端不支持 toolChoice=none 失败，交由下方独立路径兜底
     }
+
+    signal?.throwIfAborted();
 
     // 路径 2：独立摘要兜底（仅序列化待折叠旧片段并做长度封顶，不带工具定义）
     const transcript = serializeSnippetsForFallback(collapsible, this.maxFallbackChars);
@@ -122,6 +136,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       model: this.model,
       system: STANDALONE_COMPACT_SYSTEM,
       prompt: buildStandaloneCompactPrompt(transcript, focus),
+      ...(signal ? { abortSignal: signal } : {}),
     });
     const summary = fallback.text.trim();
     if (!summary) {

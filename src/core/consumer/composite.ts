@@ -12,10 +12,10 @@ export class CompositeStreamConsumer implements StreamConsumer {
     this.consumers = consumers;
   }
 
-  /** 在每轮推理开始前将全局轮次号依次同步给所有已注册的消费者。 */
-  async beginStep(step: number): Promise<void> {
+  /** 在每轮推理开始前将全局轮次号与急停取消信号依次同步给所有已注册的消费者。 */
+  async beginStep(step: number, signal?: AbortSignal): Promise<void> {
     for (const consumer of this.consumers) {
-      await consumer.beginStep?.(step);
+      await consumer.beginStep?.(step, signal);
     }
   }
 

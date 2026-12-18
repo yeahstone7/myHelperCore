@@ -1,3 +1,4 @@
+import type { ModelMessage } from 'ai';
 import type {
   AgentContext,
   AgentProducer,
@@ -25,11 +26,17 @@ export interface AgentSessionRuntimeOptions {
   onRunError?: (error: unknown) => void;
 }
 
-/** 排队等待执行的一次大循环推理任务等待句柄。 */
-export interface QueuedRunTask {
-  kind: 'run';
+/** 等待当前在途大循环结算的调用方 Promise 句柄（含首条发送与步间 steer 挂载方）。 */
+export interface RunWaiter {
   resolve?: (result: AgentRunResult) => void;
   reject?: (error: unknown) => void;
+}
+
+/** 排队等待执行的一次大循环推理任务等待句柄。 */
+export interface QueuedRunTask extends RunWaiter {
+  kind: 'run';
+  /** 由 session.send() 延迟到任务正式启动时才发射进 EventBus 的消息数组；外部直发事件时为空。 */
+  inputMessages?: ModelMessage[];
 }
 
 /** 排队等待执行的一次手动上下文压缩任务等待句柄。 */

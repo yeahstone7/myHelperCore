@@ -4,6 +4,7 @@ import type {
   AgentProducer,
   AgentRunResult,
   EventBus,
+  ProduceOptions,
   StepMaterial,
   StreamConsumer,
   ToolExecutionRecord,
@@ -13,7 +14,7 @@ import type { AgentProducerOptions, ProducerRunState, SingleStepOutput } from '.
 /**
  * 基于 Vercel AI SDK 单步 streamText 的事件驱动生产层实现：
  * 协同 AgentContext、StreamConsumer 与 EventBus 驱动多轮 AgentLoop，
- * 通过订阅 `tool.completed` 汇总工具指标，并在每步结束发射 `model.step.completed` 推进上下文聚合。
+ * 支持全链路 AbortSignal 急停、步间 steer 插话续步以及单步异常/中止时的原子回滚收口。
  */
 export class AiSdkAgentProducer implements AgentProducer {
   private readonly model: LanguageModel;
@@ -48,38 +49,63 @@ export class AiSdkAgentProducer implements AgentProducer {
   }
 
   /**
-   * 公开主入口：驱动单次大循环内的多轮事件化生产小循环（ReAct Loop），收敛或触顶后发射 run.completed 返回汇总指标。
-   * 主流程：subscribe(tool.completed) -> loop(beginStep -> prepare -> runSingleStep -> settleStep -> emit step.completed -> recordStep) -> emit(run.completed)。
+   * 公开主入口：驱动单次大循环内的多轮事件化生产小循环（ReAct Loop），收敛、急停或异常时统一发射 run.completed。
+   * 主流程：subscribe(tool.completed & steer) -> loop(beginStep -> prepare -> runSingleStep -> settleStep -> emit step.completed) -> emit(run.completed)。
    */
   async produce(
     context: AgentContext,
     consumer: StreamConsumer,
-    eventBus: EventBus
+    eventBus: EventBus,
+    options?: ProduceOptions
   ): Promise<AgentRunResult> {
+    const signal = options?.signal;
     const runIndex = this.nextRunIndex++;
     const state = this.createState();
     const stepToolMsMap = new Map<number, number>();
     let finalFinishReason = 'other';
     let finalText = '';
+    let steeredThisStep = false;
+    let activeStep: number | null = null;
 
-    // 主动订阅消费层发射的 tool.completed 事件以自动累计工具耗时、错误与内部原语统计
+    // 主动订阅 tool.completed 累计指标，并监听步内 user.message 以便接住末步 steer 插话
     const unsubscribeTools = eventBus.on('tool.completed', (event) => {
       const addedMs = this.recordToolRecord(event.step, event.payload.record, state);
       stepToolMsMap.set(event.step, (stepToolMsMap.get(event.step) ?? 0) + addedMs);
     });
+    const unsubscribeSteer = eventBus.on('user.message', () => {
+      steeredThisStep = true;
+    });
 
     try {
       for (let round = 0; round < this.maxSteps; round++) {
+        if (signal?.aborted) {
+          finalFinishReason = 'aborted';
+          break;
+        }
+
         const step = this.nextStep++;
         const stepStartMs = performance.now();
+        steeredThisStep = false;
+        activeStep = step;
 
-        // 1. 同步全局轮次号、向原材料层领料并驱动单步流式模型推理，高频流分片直推消费层
-        await consumer.beginStep?.(step);
+        // 1. 同步全局轮次号与急停信号、向原材料层领料并驱动单步流式模型推理
+        await consumer.beginStep?.(step, signal);
         const material = await context.prepare(step);
-        const output = await this.runSingleStep(material, consumer);
+        const output = await this.runSingleStep(material, consumer, signal);
+
+        if (signal?.aborted) {
+          await settleStepSafely(consumer, step);
+          finalFinishReason = 'aborted';
+          break;
+        }
 
         // 2. 等待消费层并行工具全部落定并发完 tool.completed，随后发射本步完成事件驱动 Context 封箱
         await consumer.settleStep?.(step);
+        if (signal?.aborted) {
+          finalFinishReason = 'aborted';
+          break;
+        }
+
         const toolCallNames = output.step.toolCalls.map((tc) => tc.toolName);
         await eventBus.emit({
           type: 'model.step.completed',
@@ -94,31 +120,46 @@ export class AiSdkAgentProducer implements AgentProducer {
             toolCallNames,
           },
         });
+        activeStep = null;
 
-        // 3. 记录本步指标；若模型本步未尝试任何工具调用则自然收敛结束小循环
+        // 3. 记录本步指标；仅当未发起工具调用且本步未收到步间 steer 插话时自然收敛退出
         const toolExecMs = stepToolMsMap.get(step) ?? 0;
         this.recordStep(step, stepStartMs, toolExecMs, output, state);
         finalFinishReason = output.finishReason;
         finalText = output.text;
 
-        if (output.step.toolCalls.length === 0) break;
+        if (signal?.aborted) {
+          finalFinishReason = 'aborted';
+          break;
+        }
+        if (output.step.toolCalls.length === 0 && !steeredThisStep) break;
       }
 
       const result = this.buildResult(state, finalFinishReason, finalText);
-      await eventBus.emit({
-        type: 'run.completed',
-        source: 'producer',
-        timestamp: Date.now(),
-        payload: {
-          runIndex,
-          finishReason: result.finalFinishReason,
-          totalTokens: result.totalTokens,
-          stepCount: result.stepCount,
-        },
-      });
-
+      await emitRunCompleted(eventBus, runIndex, result);
       return result;
+    } catch (error) {
+      if (activeStep !== null) {
+        await settleStepSafely(consumer, activeStep);
+      }
+
+      // 急停信号触发的取消优雅收敛返回 aborted，不向调用方抛出未捕获异常
+      if (signal?.aborted || isAbortError(error)) {
+        const aborted = this.buildResult(state, 'aborted', finalText);
+        await emitRunCompleted(eventBus, runIndex, aborted);
+        return aborted;
+      }
+
+      // 真正异常时仍必发 run.completed(error)，触发 Context 回滚 inFlightStep 与特性收口后再重抛根因
+      const failed = this.buildResult(state, 'error', finalText);
+      try {
+        await emitRunCompleted(eventBus, runIndex, failed);
+      } catch {
+        // 避免收口事件次生异常掩盖原始推理错误
+      }
+      throw error;
     } finally {
+      unsubscribeSteer();
       unsubscribeTools();
     }
   }
@@ -134,19 +175,21 @@ export class AiSdkAgentProducer implements AgentProducer {
     };
   }
 
-  /** 调用单步 streamText（不传 stopWhen，默认单步），把全部流分片交由 consumer 消费并捕获首个真实错误。 */
+  /** 调用单步 streamText（支持 abortSignal 急停），把全部流分片交由 consumer 消费并捕获首个真实错误。 */
   private async runSingleStep(
     material: StepMaterial,
-    consumer: StreamConsumer
+    consumer: StreamConsumer,
+    signal?: AbortSignal
   ): Promise<SingleStepOutput> {
     let streamError: unknown;
 
-    // 仅发起单步模型推理：所有模型输出分片统一交由 consumer 消费
+    // 仅发起单步模型推理：所有模型输出分片统一交由 consumer 消费，透传 abortSignal 支持秒断流
     const result = streamText({
       model: this.model,
       instructions: material.instructions,
       messages: material.messages,
       tools: material.tools,
+      ...(signal ? { abortSignal: signal } : {}),
       onChunk: ({ chunk }) => consumer.consume(chunk),
       onError: ({ error }) => {
         streamError ??= error;
@@ -273,4 +316,37 @@ export class AiSdkAgentProducer implements AgentProducer {
       toolCalls: state.toolCalls,
     };
   }
+}
+
+/** 发射标准 `run.completed` 领域事件，驱动上下文回滚与外层特性统一收尾。 */
+function emitRunCompleted(
+  eventBus: EventBus,
+  runIndex: number,
+  result: AgentRunResult
+): Promise<void> {
+  return eventBus.emit({
+    type: 'run.completed',
+    source: 'producer',
+    timestamp: Date.now(),
+    payload: {
+      runIndex,
+      finishReason: result.finalFinishReason,
+      totalTokens: result.totalTokens,
+      stepCount: result.stepCount,
+    },
+  });
+}
+
+/** 安全排空在途消费端工具（吞掉二次异常），避免残余并发任务在异常退出后泄漏事件。 */
+async function settleStepSafely(consumer: StreamConsumer, step: number): Promise<void> {
+  try {
+    await consumer.settleStep?.(step);
+  } catch {
+    // 急停或异常路径忽略次生错误，保持主错误/取消语义纯净
+  }
+}
+
+/** 判断异常是否属于标准 AbortError 取消异常。 */
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }

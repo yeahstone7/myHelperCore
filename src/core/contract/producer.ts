@@ -4,13 +4,24 @@ import type { StreamConsumer } from './consumer.ts';
 import type { AgentContext } from './context.ts';
 import type { CompactionReason, CompactionStrategy, EventBus } from './event.ts';
 
+/** 单次生产小循环的可选执行控制参数。 */
+export interface ProduceOptions {
+  /** 可选：外部急停取消信号（触发后秒断流式模型请求并强杀在途工具，优雅返回 aborted）。 */
+  signal?: AbortSignal;
+}
+
 /**
  * 生产层核心契约：协同原材料层（AgentContext）、消费层（StreamConsumer）与事件源（EventBus），
  * 驱动完整多轮生产循环（AgentLoop），通过事件总线同步推进状态并产出标准会话指标结果。
  */
 export interface AgentProducer {
-  /** 执行完整的多轮生产循环，直至模型自然收敛或达到最大轮次上限。 */
-  produce(context: AgentContext, consumer: StreamConsumer, eventBus: EventBus): Promise<AgentRunResult>;
+  /** 执行完整的多轮生产循环，直至模型自然收敛、达到最大轮次上限或收到外部取消信号。 */
+  produce(
+    context: AgentContext,
+    consumer: StreamConsumer,
+    eventBus: EventBus,
+    options?: ProduceOptions
+  ): Promise<AgentRunResult>;
 }
 
 /** 自动上下文压缩阈值与开关配置契约。 */
@@ -33,6 +44,8 @@ export interface CompactOptions {
   beforeInputTokens?: number;
   /** 可选：触发本次自动压缩的推理轮次编号。 */
   step?: number;
+  /** 可选：外部急停取消信号，触发时立刻中止在途压缩请求且不走降级重试。 */
+  signal?: AbortSignal;
 }
 
 /** 单次上下文压缩的执行结果摘要。 */

@@ -22,6 +22,8 @@ export class ToolCallConsumer implements StreamConsumer {
   /** 当前推理轮次编号（从 0 开始，优先由 beginStep 显式同步，兼容独立使用时的 start-step 自增）。 */
   private currentStep = -1;
   private explicitStepSynced = false;
+  /** 本轮推理关联的外部急停取消信号。 */
+  private currentSignal?: AbortSignal;
 
   /** 初始化工具调用消费者，绑定执行处理器、事件发射端、可选下游观察者与串/并行模式。 */
   constructor(options: ToolCallConsumerOptions) {
@@ -31,13 +33,14 @@ export class ToolCallConsumer implements StreamConsumer {
     this.mode = options.mode ?? 'sequential';
   }
 
-  /** 在每轮推理开始前显式同步生产层分配的全局轮次号，避免异常中断导致轮次号漂移。 */
-  beginStep(step: number): void {
+  /** 在每轮推理开始前显式同步生产层分配的全局轮次号与急停信号，避免异常中断导致轮次号漂移。 */
+  beginStep(step: number, signal?: AbortSignal): void {
     this.currentStep = step;
+    this.currentSignal = signal;
     this.explicitStepSynced = true;
   }
 
-  /** 消费流式事件：追踪轮次边界并执行合法客户端工具调用；串行模式立即发射 tool.completed。 */
+  /** 消费流式事件：追踪轮次边界并执行合法客户端工具调用；已急停时跳过工具启动与事件发射。 */
   async consume(chunk: StreamChunk): Promise<void> {
     if (chunk.type === 'start-step') {
       if (!this.explicitStepSynced) this.currentStep++;
@@ -45,6 +48,7 @@ export class ToolCallConsumer implements StreamConsumer {
       return;
     }
     if (chunk.type !== 'tool-call' || chunk.invalid || chunk.providerExecuted) return;
+    if (this.currentSignal?.aborted) return;
 
     const invocation: ToolCallInvocation = {
       toolCallId: chunk.toolCallId,
@@ -54,20 +58,23 @@ export class ToolCallConsumer implements StreamConsumer {
 
     if (this.mode === 'sequential') {
       const record = await this.runInvocation(invocation);
-      await this.emitToolCompleted(Math.max(0, this.currentStep), record);
+      if (!this.currentSignal?.aborted) {
+        await this.emitToolCompleted(Math.max(0, this.currentStep), record);
+      }
       return;
     }
 
     this.pending.push(this.runInvocation(invocation));
   }
 
-  /** 等待本轮并行工具调用全部落定，并严格按原始触发顺序发射 tool.completed 领域事件。 */
+  /** 等待本轮并行工具调用全部落定，未中止时严格按原始触发顺序发射 tool.completed 领域事件。 */
   async settleStep(step: number): Promise<void> {
     if (this.pending.length === 0) return;
 
     const tasks = this.pending;
     this.pending = [];
     const records = await Promise.all(tasks);
+    if (this.currentSignal?.aborted) return;
 
     for (const record of records) {
       await this.emitToolCompleted(step, record);
@@ -79,7 +86,7 @@ export class ToolCallConsumer implements StreamConsumer {
     const t0 = performance.now();
 
     try {
-      const outcome = await this.execute(call);
+      const outcome = await this.execute(call, this.currentSignal);
       const durationMs = outcome.durationMs ?? Math.round(performance.now() - t0);
       const ok = outcome.ok ?? true;
 

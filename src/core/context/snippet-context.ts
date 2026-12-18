@@ -61,6 +61,7 @@ export class SnippetContext implements AgentContext {
       source.on('snippet.upserted', (e) => this.onSnippetUpserted(e)),
       source.on('snippet.removed', (e) => this.onSnippetRemoved(e)),
       source.on('context.compacted', (e) => this.onContextCompacted(e)),
+      source.on('run.completed', () => this.onRunCompleted()),
     ];
 
     const detach: Unsubscribe = () => {
@@ -235,6 +236,22 @@ export class SnippetContext implements AgentContext {
     for (const id of removedSet) {
       this.pendingAfterTurn.delete(id);
     }
+  }
+
+  /**
+   * 处理 run.completed 事件：
+   * 若本轮大循环因急停或异常在步内提前退出（尚未发射 model.step.completed），
+   * 原子回滚该半截步的未封箱工具缓存、复位 inFlightStep 并保住期间合法注入的外部片段。
+   */
+  private onRunCompleted(): void {
+    if (this.inFlightStep === null) return;
+
+    this.pendingToolResults.delete(this.inFlightStep);
+    for (const pending of this.pendingAfterTurn.values()) {
+      this.snippets.set(pending.id, pending);
+    }
+    this.pendingAfterTurn.clear();
+    this.inFlightStep = null;
   }
 }
 

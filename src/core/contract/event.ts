@@ -23,12 +23,17 @@ export interface BaseAgentEvent {
   step?: number;
 }
 
+/** 运行中收到新消息时的投递策略：忙完排队（默认）、步间转向插话、或急停重开。 */
+export type MessageDeliveryMode = 'followUp' | 'steer' | 'interrupt';
+
 /** 用户或外部调用方注入初始/追问消息的领域事件。 */
 export interface UserMessageEvent extends BaseAgentEvent {
   type: 'user.message';
   payload: {
     /** 需追加到上下文时间线的标准消息数组（不允许包含 system 角色）。 */
     messages: ModelMessage[];
+    /** 可选：消息投递模式标记（供会话层区分步间 steer 与常规触发）。 */
+    delivery?: MessageDeliveryMode;
   };
 }
 

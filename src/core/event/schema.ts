@@ -20,6 +20,9 @@ export const compactionReasonSchema = z.enum(['threshold', 'manual']);
 /** 上下文压缩策略校验 Schema。 */
 export const compactionStrategySchema = z.enum(['fork', 'standalone']);
 
+/** 消息投递模式校验 Schema。 */
+export const messageDeliveryModeSchema = z.enum(['followUp', 'steer', 'interrupt']);
+
 const baseEnvelopeFields = {
   source: eventSourceTagSchema,
   timestamp: z.number().finite(),
@@ -68,6 +71,7 @@ export const userMessageEventSchema = z.object({
   type: z.literal('user.message'),
   payload: z.object({
     messages: z.array(modelMessageSchema).min(1),
+    delivery: messageDeliveryModeSchema.optional(),
   }),
 });
 

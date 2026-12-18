@@ -90,9 +90,9 @@ export function createChecklistFeature(
         await publishState(finalized, true);
       });
 
-      // 下一轮新用户输入到来时清空上一轮已收口的卡片展示，保证每轮大循环干净起步
-      const unsubUserMessage = bus.on('user.message', async () => {
-        if (!closedForTurn || currentItems.length === 0) return;
+      // 下一轮真实用户输入到来时清空上一轮已收口的卡片展示（忽略内部 feature 续推避免误清）
+      const unsubUserMessage = bus.on('user.message', async (event) => {
+        if (event.source !== 'user' || !closedForTurn || currentItems.length === 0) return;
         await publishState([], false);
       });
 

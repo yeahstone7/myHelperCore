@@ -155,6 +155,11 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
       void shutdown();
       return { consume: true };
     }
+    if (matchesKey(data, Key.escape) && busy && session.state !== 'idle') {
+      activeLoader?.setMessage('Stopping...');
+      session.abort?.('Cancelled by user (Esc)');
+      return { consume: true };
+    }
     if (matchesKey(data, Key.ctrl('d')) && editor.getText().trim() === '') {
       void shutdown();
       return { consume: true };
@@ -290,9 +295,15 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
 
     try {
       const run = await session.send({ prompt });
+      await session.whenIdle();
       streamConsumer.renderFallbackText(run.finalText);
       stats.turns += 1;
       stats.totalTokens += run.totalTokens;
+
+      if (run.finalFinishReason === 'aborted') {
+        transcript.addChild(new Spacer(1));
+        transcript.addChild(new Text(styles.yellow('⏹ Stopped.'), 1, 0));
+      }
 
       transcript.addChild(new Spacer(1));
       transcript.addChild(new Text(formatTurnFooter(run), 1, 0));
@@ -327,7 +338,7 @@ function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: 
     styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),
     styles.gray(`log: ${displayLog}`),
     styles.gray(
-      'Enter send · Shift+Enter newline · @ files · /help /skills /compact /log /clear /exit · Ctrl+C quit'
+      'Enter send · Shift+Enter newline · Esc stop · @ files · /help /skills /compact /log /clear /exit · Ctrl+C quit'
     ),
   ];
   box.addChild(new Text(lines.join('\n'), 0, 0));
@@ -392,6 +403,7 @@ function formatHelpText(): string {
     styles.boldCyan('Shortcuts & Commands'),
     `${styles.cyan('Enter')}           Send message`,
     `${styles.cyan('Shift+Enter')}     Insert newline`,
+    `${styles.cyan('Esc')}             Abort active turn / tool`,
     `${styles.cyan('@<query>')}        Fuzzy file picker in workspace`,
     `${styles.cyan('/skills')}         List loaded skills`,
     `${styles.cyan('/compact [focus]')} Compact history via Cache-Safe Fork`,

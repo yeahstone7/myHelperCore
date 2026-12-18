@@ -104,7 +104,9 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
   const session = await createAgentSession(options);
   try {
-    return await session.send(options);
+    const result = await session.send(options);
+    await session.whenIdle();
+    return result;
   } finally {
     await session.close();
   }
