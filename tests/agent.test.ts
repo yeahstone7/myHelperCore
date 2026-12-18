@@ -11,7 +11,7 @@ import type { StreamChunk } from '../src/core/contract/consumer.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
 import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
 import { requestedCalls } from '../src/core/shared/metrics.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { clampThinkingBudget, localModel } from '../src/core/shared/model.ts';
 import { createSkillFeature } from '../src/features/skill/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
@@ -576,4 +576,11 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
       'session.ended',
     ]
   );
+});
+
+test('clampThinkingBudget reserves answer room when budget meets or exceeds maxTokens', () => {
+  assert.equal(clampThinkingBudget(12288, undefined), 12288);
+  assert.equal(clampThinkingBudget(12288, 24576), 12288);
+  assert.equal(clampThinkingBudget(20480, 20480), 16384);
+  assert.equal(clampThinkingBudget(4096, 2048), 1024);
 });

@@ -25,6 +25,12 @@ export const OMLX_COMPACT_RESERVE_TOKENS = parsePositiveInt(
 export const OMLX_MAX_OUTPUT_TOKENS = parseOptionalPositiveInt(
   process.env.OMLX_MAX_OUTPUT_TOKENS
 );
+/** 可选：单步思考链路 Token 预算上限（如 12288），通过 OMLX_THINKING_BUDGET 环境变量配置。 */
+export const OMLX_THINKING_BUDGET = parseOptionalPositiveInt(
+  process.env.OMLX_THINKING_BUDGET
+);
+
+const MIN_ANSWER_ROOM_TOKENS = 4096;
 
 /** 解析环境变量中的正整数配置，缺失或非法时回退默认值。 */
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -38,17 +44,41 @@ function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-/** OpenAI 兼容模型客户端（默认连接 .env 中的 oMLX 服务），并注入推理强度参数。 */
+/** 对齐 pi 的预算保护：当配置了 max_tokens 时确保思考预算为其留出足够的正文与工具调用空间。 */
+export function clampThinkingBudget(budget: number, maxTokens?: number): number {
+  if (maxTokens === undefined || !Number.isFinite(maxTokens) || maxTokens <= 1) {
+    return budget;
+  }
+  if (budget < maxTokens) return budget;
+  const answerRoom = Math.min(MIN_ANSWER_ROOM_TOKENS, Math.floor(maxTokens / 2));
+  return Math.max(1, maxTokens - answerRoom);
+}
+
+/** OpenAI 兼容模型客户端（默认连接 .env 中的 oMLX 服务），并注入推理强度与可选思考预算。 */
 export const omlx = createOpenAICompatible({
   name: 'omlx',
   baseURL: OMLX_BASE_URL,
   apiKey: process.env.OMLX_API_KEY,
   includeUsage: true,
-  /** 透传请求体并补齐默认 reasoning_effort，使不同模型推理档位可由环境变量统一控制。 */
-  transformRequestBody: (args) => ({
-    ...args,
-    reasoning_effort: args.reasoning_effort ?? OMLX_REASONING_EFFORT,
-  }),
+  /** 透传请求体并补齐默认 reasoning_effort 与受 max_tokens 约束的 thinking_budget。 */
+  transformRequestBody: (args) => {
+    const rawBudget =
+      typeof args.thinking_budget === 'number' ? args.thinking_budget : OMLX_THINKING_BUDGET;
+    const rawMaxTokens =
+      typeof args.max_tokens === 'number'
+        ? args.max_tokens
+        : typeof args.max_completion_tokens === 'number'
+          ? args.max_completion_tokens
+          : undefined;
+    const thinkingBudget =
+      rawBudget !== undefined ? clampThinkingBudget(rawBudget, rawMaxTokens) : undefined;
+
+    return {
+      ...args,
+      reasoning_effort: args.reasoning_effort ?? OMLX_REASONING_EFFORT,
+      ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
+    };
+  },
 });
 
 /** 默认对话模型实例，供 QuickJS Agent 与对照组共同调用。 */
