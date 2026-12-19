@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -25,9 +26,17 @@ function makeModelStream(parts: StreamPart[]): DoStreamResult {
   };
 }
 
-test('createJsonlLoggerFeature persists full ordered AgentEvent stream to .myhelper/logs/*.jsonl', async (t) => {
+test('createJsonlLoggerFeature persists full ordered AgentEvent stream to global MYHELPER_HOME/logs/*.jsonl', async (t) => {
+  const prevHome = process.env.MYHELPER_HOME;
+  const home = await mkdtemp(path.join(tmpdir(), 'myhelper-home-'));
   const cwd = await mkdtemp(path.join(tmpdir(), 'myhelper-logger-'));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
+  process.env.MYHELPER_HOME = home;
+  t.after(async () => {
+    if (prevHome === undefined) delete process.env.MYHELPER_HOME;
+    else process.env.MYHELPER_HOME = prevHome;
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
 
   const code = 'return await tools.call("skill__activate", { name: "demo" })';
   let step = 0;
@@ -70,8 +79,9 @@ test('createJsonlLoggerFeature persists full ordered AgentEvent stream to .myhel
     { name: 'demo', description: 'Demo skill', content: 'Demo body' },
   ]);
 
-  assert.ok(logger.filePath.startsWith(path.join(cwd, '.myhelper', 'logs')));
+  assert.ok(logger.filePath.startsWith(path.join(home, 'logs')));
   assert.ok(logger.filePath.endsWith('.jsonl'));
+  assert.equal(existsSync(path.join(cwd, '.myhelper')), false);
 
   const session = await createAgentSession({
     cwd,

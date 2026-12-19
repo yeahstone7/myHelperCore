@@ -9,18 +9,14 @@ export const DEFAULT_MAX_BYTES = 50 * 1024;
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 30;
 
 /**
- * 将目标路径归一化为绝对路径并校验其位于工作区目录内，防止通过 `../` 或绝对路径越界访问。
+ * 解析目标文件路径：相对路径基于 `cwd` 归一化，绝对路径直接规范化。
+ * 当前暂不锁定工作区目录边界，安全模式与路径权限策略留待后续建设。
  */
 export function resolveWorkspacePath(cwd: string, targetPath: string): string {
   const root = path.resolve(cwd);
-  const resolved = path.isAbsolute(targetPath)
+  return path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
     : path.resolve(root, targetPath);
-
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    throw new Error(`Path "${targetPath}" resolves outside workspace "${root}"`);
-  }
-  return resolved;
 }
 
 /**

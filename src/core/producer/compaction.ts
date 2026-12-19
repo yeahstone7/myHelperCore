@@ -171,7 +171,7 @@ function buildForkCompactPrompt(focus?: string): string {
     'Use these sections (omit any empty section):',
     '1. **Goal & User Constraints**: Original request, explicit requirements, preferences, and hard constraints.',
     '2. **Progress & Key Decisions**: Completed work, verified facts, and technical decisions.',
-    '3. **Files & Workspace State**: Exact file paths read, created, or modified, plus any important offloaded output paths under `.myhelper/tool-outputs/`.',
+    '3. **Files & Workspace State**: Exact file paths read, created, or modified, plus any important offloaded output paths under `~/.myhelper/tool-outputs/`.',
     '4. **Errors & Pitfalls**: Failures encountered, root causes, and fixes applied.',
     '5. **Next Steps**: Immediate pending actions required to finish the current task.',
     '',

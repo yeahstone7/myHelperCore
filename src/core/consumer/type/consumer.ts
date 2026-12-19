@@ -41,7 +41,7 @@ export interface RunJsConsumerOptions {
   observer?: StreamConsumer;
   /** 可选：触发无损落盘与索引卡片的 UTF-8 字节阈值，默认 10 KiB（10240）。 */
   outputOffloadBytes?: number;
-  /** 可选：超长输出落盘相对根目录，默认 `.myhelper/tool-outputs`。 */
+  /** 可选：超长输出落盘根目录（默认全局 `~/.myhelper/tool-outputs`；相对路径基于 cwd 解析）。 */
   outputOffloadDir?: string;
 }
 
@@ -58,7 +58,7 @@ export interface OutputOffloadOptions {
   output: string;
   /** 超过该 UTF-8 字节数即触发外置落盘，默认 10 KiB（10240）。 */
   thresholdBytes?: number;
-  /** 落盘相对工作区目录，默认 `.myhelper/tool-outputs`。 */
+  /** 落盘根目录（默认全局 `~/.myhelper/tool-outputs`；相对路径基于 cwd 解析）。 */
   baseDir?: string;
   /** 头尾预览各自最多展示的行数，默认 25 行。 */
   previewLines?: number;
@@ -72,8 +72,8 @@ export interface OutputOffloadResult {
   offloaded: boolean;
   /** 返回给模型的文本（未超限时为原输出，超限时为结构化索引卡片）。 */
   text: string;
-  /** 若成功写盘，返回相对于工作区根目录的文件路径（便于模型直接传给 tools.read）。 */
-  relativePath?: string;
+  /** 若成功写盘，返回落盘文件的绝对路径。 */
+  filePath?: string;
   /** 原始输出的 UTF-8 总字节数。 */
   totalBytes: number;
   /** 原始输出的总行数。 */

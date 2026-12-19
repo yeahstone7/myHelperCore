@@ -37,6 +37,7 @@ function buildCodeModeSystemPrompt(options: AgentSessionOptions): string {
     '',
     'Inside `run_js` JavaScript code, these pre-bound globals are available:',
     '```js',
+    '// Relative paths resolve against <cwd>; absolute paths (e.g. /tmp/...) are also accepted.',
     '// await tools.read({ path, offset?, limit? }) -> string (1-indexed; capped at 2000 lines / 50 KiB)',
     '// await tools.write({ path, content }) -> string (create or overwrite a file)',
     '// await tools.edit({ path, edits: [{ oldText, newText }] }) -> string (each oldText must match uniquely)',
@@ -51,7 +52,7 @@ function buildCodeModeSystemPrompt(options: AgentSessionOptions): string {
     '- Minimize LLM turns WITHOUT sacrificing correctness or verification.',
     '- Concurrency vs. order: run independent reads/queries concurrently with `Promise.all`; run dependent edits/writes and build/test commands sequentially inside the same `run_js` call.',
     '- Process data inside QuickJS: parse, join, filter, aggregate, and compute exact 1-based line numbers in JS, returning only concise structured evidence instead of dumping raw files or API pages.',
-    '- Output budget: any `run_js` output larger than 10 KiB is saved to `.myhelper/tool-outputs/` and returned as a head/tail index card. Read offloaded files with restraint and strictly on demand (targeted `offset`/`limit` or JS filtering), never dump whole offloaded files back into context.',
+    '- Output budget: any `run_js` output larger than 10 KiB is saved to the global `~/.myhelper/tool-outputs/` directory (outside `<cwd>`) and returned as a head/tail index card with its full path. Read offloaded files with restraint and strictly on demand (targeted `offset`/`limit` or JS filtering), never dump whole offloaded files back into context.',
     '- Quality first: always read actual files before editing, check `exitCode` and test outputs before concluding, never guess numbers or line numbers, and `await` every tool call before returning.',
     '- Do not repeat unchanged checks. Once verified, give a concise final answer.',
   ];

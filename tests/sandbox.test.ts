@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -92,10 +92,24 @@ test('domain discovery, errors and concurrent calls resolved out of order', asyn
 
 test('invalid input, syntax, runtime and OOM errors are contained and returned to the model', async (t) => {
   const runner = await setup(t);
+  const externalDir = await mkdtemp(join(tmpdir(), 'myhelper-qjs-ext-'));
+  t.after(() => rm(externalDir, { recursive: true, force: true }));
+  const externalFile = join(externalDir, 'scratch.txt');
+  await writeFile(externalFile, 'outside ok', 'utf8');
+
+  // 暂不锁定工作区边界：允许直接读写 cwd 之外的绝对/相对路径
+  const extRw = await runner.run(`
+    const text = await tools.read({ path: ${JSON.stringify(externalFile)} });
+    await tools.write({ path: ${JSON.stringify(externalFile)}, content: text + '!' });
+    return await tools.read({ path: ${JSON.stringify(externalFile)} });
+  `);
+  assert.equal(extRw.exitCode, 0);
+  assert.equal(extRw.output, 'outside ok!');
+  assert.equal(await readFile(externalFile, 'utf8'), 'outside ok!');
+
   for (const [code, match] of [
     ['return (', /SyntaxError/],
     ['throw new Error("broken")', /broken/],
-    ['await tools.read({path:"../example"})', /outside workspace/],
     ['await tools.write({path:"a"})', /content/],
     ['const a = []; for (let i = 0; i < 1e7; i++) a.push("x".repeat(100));', /memory/i],
   ] as const) {
@@ -104,6 +118,32 @@ test('invalid input, syntax, runtime and OOM errors are contained and returned t
     assert.match(r.output, match);
   }
   assert.equal((await runner.run('return "alive"')).output, 'alive');
+
+  // 验证 SyntaxError 扣除 IIFE 包装偏移，附带源码片段、^ 列定位与常见错误提示
+  const midSyntax = await runner.run('const a = 1;\nconst b = (2 + 3;\nreturn b;');
+  assert.equal(midSyntax.exitCode, 1);
+  assert.match(midSyntax.output, /SyntaxError:.*\(line 2, col 17\)/);
+  assert.match(midSyntax.output, />\s*2 \| const b = \(2 \+ 3;/);
+  assert.match(midSyntax.output, /\|\s+\^/);
+  assert.match(midSyntax.output, /1 \| const a = 1;/);
+  assert.match(midSyntax.output, /3 \| return b;/);
+
+  const eofSyntax = await runner.run('return (');
+  assert.equal(eofSyntax.exitCode, 1);
+  assert.match(eofSyntax.output, /end of script, after line 1/);
+  assert.match(eofSyntax.output, />\s*1 \| return \(/);
+  assert.match(eofSyntax.output, /Hint: Reached end of script/);
+
+  const strSyntax = await runner.run('const s = "hello\nworld";\nreturn s;');
+  assert.equal(strSyntax.exitCode, 1);
+  assert.match(strSyntax.output, /SyntaxError:.*\(line 1, col 11\)/);
+  assert.match(strSyntax.output, /Hint: Check for unescaped quotes/);
+
+  const longLineSyntax = await runner.run(`const msg = "${'a'.repeat(220)}" + (1 + 2;`);
+  assert.equal(longLineSyntax.exitCode, 1);
+  assert.match(longLineSyntax.output, /SyntaxError:.*\(line 1, col \d+\)/);
+  assert.match(longLineSyntax.output, /\.\.\./);
+  assert.match(longLineSyntax.output, /\^/);
 
   const shadowErr = await runner.run('const [tools] = await Promise.all([tools.list({})]); return tools;');
   assert.equal(shadowErr.exitCode, 1);

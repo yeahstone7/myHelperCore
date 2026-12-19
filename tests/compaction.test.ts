@@ -120,7 +120,7 @@ test('auto threshold compaction runs Cache-Safe Fork inside step barrier, preser
   });
 
   const bus = new InMemoryEventBus();
-  const logger = createJsonlLoggerFeature({ cwd });
+  const logger = createJsonlLoggerFeature({ logDir: join(cwd, 'logs') });
   const session = await createAgentSession({
     cwd,
     maxSteps: 4,

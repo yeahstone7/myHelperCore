@@ -332,7 +332,10 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
 function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: string): Box {
   const box = new Box(1, 0, styles.cardBg);
   const skillLabel = skills.length > 0 ? skills.map((s) => s.name).join(', ') : 'none';
-  const displayLog = path.relative(cwd, logFilePath) || logFilePath;
+  const cwdRoot = path.resolve(cwd);
+  const insideCwd =
+    logFilePath === cwdRoot || logFilePath.startsWith(cwdRoot + path.sep);
+  const displayLog = insideCwd ? path.relative(cwdRoot, logFilePath) || logFilePath : logFilePath;
   const lines = [
     `${styles.boldCyan('myHelperCore')} ${styles.gray('·')} ${styles.bold(OMLX_MODEL)}`,
     styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),

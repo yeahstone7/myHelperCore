@@ -230,7 +230,7 @@ async function evaluateAndFinish(
   if (evalRes.error) {
     const dumped = vm.dump(evalRes.error);
     evalRes.error.dispose();
-    return classifyError(dumped, deadline, timeoutMs);
+    return classifyError(dumped, deadline, timeoutMs, code);
   }
 
   // 将 QuickJS Promise 桥接为宿主 Promise 并排空微任务队列
@@ -242,7 +242,7 @@ async function evaluateAndFinish(
   if (settled.error) {
     const dumped = vm.dump(settled.error);
     settled.error.dispose();
-    return classifyError(dumped, deadline, timeoutMs);
+    return classifyError(dumped, deadline, timeoutMs, code);
   }
 
   // 拦截漏写 await 的挂起工具调用，并格式化脚本返回值
@@ -255,7 +255,7 @@ async function evaluateAndFinish(
     if (finRes.error) {
       const dumped = vm.dump(finRes.error);
       finRes.error.dispose();
-      return { exitCode: 1, failure: formatError(dumped) };
+      return { exitCode: 1, failure: formatError(dumped, code) };
     }
     finRes.value.dispose();
 
@@ -283,37 +283,161 @@ function disposeSandbox(
 }
 
 /** 区分超时中断（退出码 124）与普通语法/运行错误（退出码 1），并将错误格式化为可读文本。 */
-function classifyError(dumped: unknown, deadline: number, timeoutMs: number): EvalOutcome {
+function classifyError(
+  dumped: unknown,
+  deadline: number,
+  timeoutMs: number,
+  code?: string
+): EvalOutcome {
   const rawMsg =
     dumped && typeof dumped === 'object' ? (dumped as { message?: unknown }).message : dumped;
   const interrupted = typeof rawMsg === 'string' && rawMsg.includes('interrupted');
   if (Date.now() >= deadline && interrupted) {
     return { exitCode: 124, failure: `Script timed out after ${timeoutMs / 1000}s.` };
   }
-  return { exitCode: 1, failure: formatError(dumped) };
+  return { exitCode: 1, failure: formatError(dumped, code) };
 }
 
-/** 将 QuickJS 导出的异常对象格式化为可读错误文本，并附带 agent.js 行列号与常见踩坑提示（限 2000 字符）。 */
-function formatError(dumped: unknown): string {
+const MAX_ERROR_CHARS = 2000;
+const SYNTAX_CONTEXT_LINES = 2;
+const SYNTAX_MAX_LINE_WIDTH = 160;
+
+/** 将 QuickJS 导出的异常对象格式化为可读错误文本，为 SyntaxError 修正行号并附带源码片段与 ^ 指示符。 */
+function formatError(dumped: unknown, code?: string): string {
   if (dumped && typeof dumped === 'object') {
-    const err = dumped as { name?: unknown; message?: unknown; stack?: unknown };
+    const err = dumped as {
+      name?: unknown;
+      message?: unknown;
+      stack?: unknown;
+      lineNumber?: unknown;
+    };
     const name = typeof err.name === 'string' && err.name ? err.name : 'Error';
     const message = typeof err.message === 'string' ? err.message : '';
     const head = message ? `${name}: ${message}` : name;
     const stack = typeof err.stack === 'string' ? err.stack : '';
-    const loc = stack.match(/agent\.js:\d+(?::\d+)?/)?.[0];
-    const base = loc ? `${head} (${loc})` : head;
+    const locMatch = stack.match(/agent\.js:(\d+)(?::(\d+))?/);
+
+    // 针对 SyntaxError 扣除异步 IIFE 包装的 1 行偏移，并附带上下源码片段、列指示符与高频修复提示
+    if (name === 'SyntaxError' && code !== undefined) {
+      const rawLine = locMatch
+        ? Number(locMatch[1])
+        : typeof err.lineNumber === 'number'
+          ? err.lineNumber
+          : undefined;
+      const col = locMatch?.[2] ? Number(locMatch[2]) : undefined;
+      if (rawLine !== undefined && Number.isFinite(rawLine) && rawLine >= 1) {
+        return formatSyntaxErrorWithContext(head, message, code, rawLine, col).slice(
+          0,
+          MAX_ERROR_CHARS
+        );
+      }
+    }
+
+    const base = locMatch ? `${head} (${locMatch[0]})` : head;
 
     // 针对模型高频误将局部变量命名为 tools 触发 TDZ 的场景，附加明确修复提示
     if (name === 'ReferenceError' && /\btools\b.*not initialized/i.test(message)) {
       return `${base}\nHint: Do not declare a local variable named "tools" (it shadows the global tools object). Rename your local variable (e.g. "domainTools").`.slice(
         0,
-        2000
+        MAX_ERROR_CHARS
       );
     }
-    return base.slice(0, 2000);
+    return base.slice(0, MAX_ERROR_CHARS);
   }
-  return String(dumped).slice(0, 2000);
+  return String(dumped).slice(0, MAX_ERROR_CHARS);
+}
+
+/** 构造带修正行号、上下源码片段、^ 列定位与常见语法提示的 SyntaxError 错误文本。 */
+function formatSyntaxErrorWithContext(
+  head: string,
+  message: string,
+  code: string,
+  rawLine: number,
+  col?: number
+): string {
+  const lines = code.split('\n');
+  // 包装模板为 `(async () => {\n${code}\n})()`，故用户代码第 1 行对应 agent.js 第 2 行
+  const userLine = rawLine - 1;
+  const output: string[] = [];
+
+  if (userLine > lines.length) {
+    output.push(`${head} (end of script, after line ${lines.length})`);
+    const start = Math.max(1, lines.length - 1);
+    const width = String(lines.length).length;
+    for (let ln = start; ln <= lines.length; ln++) {
+      const marker = ln === lines.length ? '>' : ' ';
+      const text = clipContextLine(lines[ln - 1]!.replace(/\t/g, '  '), SYNTAX_MAX_LINE_WIDTH);
+      output.push(`${marker} ${String(ln).padStart(width)} | ${text}`);
+    }
+    output.push(
+      'Hint: Reached end of script — check for an unclosed "(", "{", "[", string, or template literal.'
+    );
+    return output.join('\n');
+  }
+
+  const targetLine = Math.max(1, userLine);
+  const locationLabel =
+    col !== undefined ? `line ${targetLine}, col ${col}` : `line ${targetLine}`;
+  output.push(`${head} (${locationLabel})`);
+
+  const start = Math.max(1, targetLine - SYNTAX_CONTEXT_LINES);
+  const end = Math.min(lines.length, targetLine + SYNTAX_CONTEXT_LINES);
+  const width = String(end).length;
+
+  for (let ln = start; ln <= end; ln++) {
+    const rawText = lines[ln - 1] ?? '';
+    const isTarget = ln === targetLine;
+    const prefix = `${isTarget ? '>' : ' '} ${String(ln).padStart(width)} | `;
+
+    if (isTarget && col !== undefined) {
+      const windowed = windowLineAroundCol(rawText, col, SYNTAX_MAX_LINE_WIDTH);
+      output.push(`${prefix}${windowed.text}`);
+      output.push(`${' '.repeat(width + 3)}| ${' '.repeat(windowed.caretCol)}^`);
+    } else {
+      output.push(`${prefix}${clipContextLine(rawText.replace(/\t/g, '  '), SYNTAX_MAX_LINE_WIDTH)}`);
+    }
+  }
+
+  if (/unexpected end of string/i.test(message)) {
+    output.push(
+      'Hint: Check for unescaped quotes, backticks, backslashes, or a literal newline inside a string (use template literals or escape with \\).'
+    );
+  }
+  return output.join('\n');
+}
+
+/** 对非出错的上下文行做定宽尾部截断，防止超长单行字符串挤爆报错输出。 */
+function clipContextLine(expanded: string, maxWidth: number): string {
+  if (expanded.length <= maxWidth) return expanded;
+  return `${expanded.slice(0, maxWidth - 3)}...`;
+}
+
+/** 围绕指定 1-based 列号截取定宽窗口并换算制表符展开后的 ^ 指示符偏移量。 */
+function windowLineAroundCol(
+  rawLine: string,
+  col: number,
+  maxWidth: number
+): { text: string; caretCol: number } {
+  const safeCol = Math.max(1, Math.min(col, rawLine.length + 1));
+  const visualCol = rawLine.slice(0, safeCol - 1).replace(/\t/g, '  ').length;
+  const expanded = rawLine.replace(/\t/g, '  ');
+  if (expanded.length <= maxWidth) {
+    return { text: expanded, caretCol: visualCol };
+  }
+
+  const half = Math.floor(maxWidth / 2);
+  let sliceStart = Math.max(0, visualCol - half);
+  let sliceEnd = sliceStart + maxWidth;
+  if (sliceEnd > expanded.length) {
+    sliceEnd = expanded.length;
+    sliceStart = Math.max(0, sliceEnd - maxWidth);
+  }
+  const hasLeft = sliceStart > 0;
+  const hasRight = sliceEnd < expanded.length;
+  const body = expanded.slice(sliceStart, sliceEnd);
+  const text = `${hasLeft ? '...' : ''}${body}${hasRight ? '...' : ''}`;
+  const caretCol = (hasLeft ? 3 : 0) + (visualCol - sliceStart);
+  return { text, caretCol: Math.max(0, caretCol) };
 }
 
 /** 排空 QuickJS 运行时内所有待执行的微任务队列（Promise 回调），防止异步链停滞。 */

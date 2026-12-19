@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentEvent, EventBus, Unsubscribe } from '../../core/contract/index.ts';
+import { getDefaultLogsDir } from '../../core/shared/paths.ts';
 import type { JsonlLoggerFeature, JsonlLoggerOptions } from './type/logger.ts';
 
 export type { JsonlLoggerFeature, JsonlLoggerOptions } from './type/logger.ts';
@@ -26,14 +27,12 @@ export function createJsonlLoggerFeature(options: JsonlLoggerOptions = {}): Json
   };
 }
 
-/** 推导本次会话的 JSONL 日志绝对路径（默认 `<cwd>/.myhelper/logs/<时间戳>-<短id>.jsonl`）。 */
+/** 推导本次会话的 JSONL 日志绝对路径（默认全局 `~/.myhelper/logs/<时间戳>-<短id>.jsonl`）。 */
 function resolveLogFilePath(options: JsonlLoggerOptions): string {
   if (options.filePath) {
     return path.resolve(options.filePath);
   }
-  const logDir = options.logDir
-    ? path.resolve(options.logDir)
-    : path.resolve(options.cwd ?? '.', '.myhelper', 'logs');
+  const logDir = options.logDir ? path.resolve(options.logDir) : getDefaultLogsDir();
   const stamp = formatFileTimestamp(new Date());
   const shortId = randomUUID().slice(0, 8);
   return path.join(logDir, `${stamp}-${shortId}.jsonl`);

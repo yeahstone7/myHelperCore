@@ -4,9 +4,9 @@ import type { AgentFeature } from '../../../core/contract/index.ts';
 export interface JsonlLoggerOptions {
   /** 可选：显式指定完整日志文件路径（指定时忽略 logDir 与 cwd）。 */
   filePath?: string;
-  /** 可选：日志存放目录（默认 `<cwd>/.myhelper/logs`）。 */
+  /** 可选：日志存放目录（默认全局 `~/.myhelper/logs`，可通过 `MYHELPER_HOME` 覆盖）。 */
   logDir?: string;
-  /** 当前工作区根目录（未传 filePath/logDir 时用于推导默认日志目录）。 */
+  /** 保留向后兼容字段（默认日志现已统一写入全局目录）。 */
   cwd?: string;
 }
 

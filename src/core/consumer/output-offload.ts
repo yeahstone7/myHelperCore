@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { getDefaultToolOutputsDir } from '../shared/paths.ts';
 import type { OutputOffloadOptions, OutputOffloadResult } from './type/consumer.ts';
 
 /** 触发 `run_js` 输出落盘与索引卡片的默认 UTF-8 字节阈值（10 KiB）。 */
@@ -9,7 +10,6 @@ export const DEFAULT_OFFLOAD_THRESHOLD_BYTES = 10 * 1024;
 export const RUN_JS_CAPTURE_MAX_BYTES = 512 * 1024;
 export const RUN_JS_CAPTURE_MAX_LINES = 20_000;
 
-const DEFAULT_OFFLOAD_BASE_DIR = path.join('.myhelper', 'tool-outputs');
 const DEFAULT_PREVIEW_LINES = 25;
 const DEFAULT_PREVIEW_SIDE_BYTES = 2 * 1024;
 
@@ -24,7 +24,7 @@ export function createOutputSessionTag(now = new Date()): string {
 /**
  * 检查 `run_js` 原始输出是否超过 10 KiB 阈值：
  * - 未超过时原样透传，零额外开销；
- * - 超过时将完整原文无损落盘至 `.myhelper/tool-outputs/`，并返回含头尾预览、元信息与克制按需读取提示的索引卡片。
+ * - 超过时将完整原文无损落盘至全局目录（默认 `~/.myhelper/tool-outputs/`），并返回含头尾预览、元信息与克制按需读取提示的索引卡片。
  */
 export async function offloadLargeOutput(
   options: OutputOffloadOptions
@@ -38,11 +38,15 @@ export async function offloadLargeOutput(
     return { offloaded: false, text: options.output, totalBytes, totalLines };
   }
 
-  // 将完整原始输出写入会话隔离目录，失败时保留头尾预览并附加降级提示而不中断主循环
-  const baseDir = options.baseDir ?? DEFAULT_OFFLOAD_BASE_DIR;
+  // 将完整原始输出写入全局目录（或显式指定的 baseDir），失败时保留头尾预览并附加降级提示而不中断主循环
+  const baseDir = options.baseDir ?? getDefaultToolOutputsDir();
   const fileName = `step-${options.step}-call-${options.callSeq}.txt`;
   const absPath = path.resolve(options.cwd, baseDir, options.sessionTag, fileName);
-  const relativePath = path.relative(options.cwd, absPath).split(path.sep).join('/');
+  const cwdRoot = path.resolve(options.cwd);
+  const insideCwd = absPath === cwdRoot || absPath.startsWith(cwdRoot + path.sep);
+  const displayPath = insideCwd
+    ? path.relative(cwdRoot, absPath).split(path.sep).join('/')
+    : absPath;
 
   let writeError: string | undefined;
   try {
@@ -66,7 +70,7 @@ export async function offloadLargeOutput(
     totalBytes,
     totalLines,
     thresholdBytes,
-    relativePath: writeError ? undefined : relativePath,
+    filePath: writeError ? undefined : displayPath,
     writeError,
     previewSection,
   });
@@ -74,7 +78,7 @@ export async function offloadLargeOutput(
   return {
     offloaded: true,
     text: card,
-    ...(writeError ? {} : { relativePath }),
+    ...(writeError ? {} : { filePath: absPath }),
     totalBytes,
     totalLines,
   };
@@ -190,7 +194,7 @@ function formatIndexCard(params: {
   totalBytes: number;
   totalLines: number;
   thresholdBytes: number;
-  relativePath?: string;
+  filePath?: string;
   writeError?: string;
   previewSection: string;
 }): string {
@@ -198,8 +202,8 @@ function formatIndexCard(params: {
     `[Output Index Card: ${formatKiB(params.totalBytes)} (${params.totalBytes} bytes), ${params.totalLines} lines > ${formatKiB(params.thresholdBytes)} threshold]`,
   ];
 
-  if (params.relativePath) {
-    header.push(`Full output saved to: ${params.relativePath}`);
+  if (params.filePath) {
+    header.push(`Full output saved to: ${params.filePath}`);
     header.push(
       'Guidance: Read this file with restraint and strictly on demand — do NOT dump the entire file back into context. Use `tools.read({ path, offset, limit })` for small targeted slices, or filter/search it inside `run_js` and return only concise evidence.'
     );
