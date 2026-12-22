@@ -3,43 +3,51 @@ import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { createAgentSession } from './core/agent.ts';
 import { ConsoleStreamConsumer } from './core/consumer/console.ts';
 import type {
   AgentFeature,
   AgentRunResult,
-  AgentSessionOptions,
   ModelContract,
   ReasoningEffort,
 } from './core/contract/index.ts';
 import { requestedCalls } from './core/shared/metrics.ts';
+import { createChecklistFeature, type ChecklistChangeEvent } from './features/checklist/index.ts';
+import {
+  createJsonlLoggerFeature,
+  createSessionResumeFeature,
+  listSavedSessions,
+  type ResumedSessionFeature,
+} from './features/logger/index.ts';
+import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
 import {
   defaultModel,
   defaultModelRegistry,
   parseReasoningEffort,
-} from './core/shared/model.ts';
-import { createChecklistFeature, type ChecklistChangeEvent } from './features/checklist/index.ts';
-import { createJsonlLoggerFeature } from './features/logger/index.ts';
-import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
+  resolveRegisteredModelRef,
+} from './models/index.ts';
+import { createAgentSession, type AgentSessionOptions } from './session/index.ts';
 
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
 
 /**
- * CLI 主入口：解析命令行参数、校验工作区并按需加载 skills/ 与标准模型；
- * 支持 `--list-models` 查看可用云端/本地模型，传入任务文本或 `--prompt-file` 时单次运行，否则启动交互式大循环。
- * 主流程：parseArgs -> listModels? -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop -> session.close()。
+ * CLI 主入口：解析命令行参数、校验工作区并按需加载 skills/、模型或磁盘历史会话；
+ * 支持 `--list-models` / `--list-sessions` / `--resume <last|id|path>` / `--fork`，
+ * 传入任务文本或 `--prompt-file` 时单次运行，否则启动长驻交互式大循环。
+ * 主流程：parseArgs -> listModels/listSessions? -> loadResume? -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop。
  */
 async function main() {
-  // 解析命令行选项（含 --model / --reasoning-effort / --list-models / --refresh-models 等）
   const { values, positionals } = parseArgs({
     options: {
-      cwd: { type: 'string', default: '.' },
+      cwd: { type: 'string' },
       model: { type: 'string', short: 'm' },
       'reasoning-effort': { type: 'string' },
       'preserve-reasoning': { type: 'boolean', default: false },
       'no-preserve-reasoning': { type: 'boolean', default: false },
       'list-models': { type: 'boolean', default: false },
       'refresh-models': { type: 'boolean', default: false },
+      'list-sessions': { type: 'boolean', default: false },
+      resume: { type: 'string', short: 'r' },
+      fork: { type: 'boolean', default: false },
       skills: { type: 'string' },
       'no-skills': { type: 'boolean', default: false },
       'max-steps': { type: 'string' },
@@ -54,7 +62,7 @@ async function main() {
 
   if (values.help) {
     console.log(
-      'npm run agent -- [--cwd=DIR] [--model=<provider>/<model>] [--reasoning-effort=none|low|medium|high|max|xhigh] [--list-models] [--refresh-models] [--skills=DIR | --no-skills] [--max-steps=N] [--prompt-file=FILE] [--log-dir=DIR] [--result-json=FILE] [--verbose] ["your task"]'
+      'npm run agent -- [--cwd=DIR] [--model=<provider>/<model>] [--reasoning-effort=none|low|medium|high|max|xhigh] [--resume=last|<id>|<path>] [--fork] [--list-sessions] [--list-models] [--refresh-models] [--skills=DIR | --no-skills] [--max-steps=N] [--prompt-file=FILE] [--log-dir=DIR] [--result-json=FILE] [--verbose] ["your task"]'
     );
     console.log(
       `Default model: ${defaultModel.fullId} (reasoningEffort=${defaultModel.defaultCallOptions.reasoningEffort ?? 'default'})`
@@ -63,6 +71,8 @@ async function main() {
     console.log('Runs local file tools and shell commands with your permissions. Use a trusted workspace.');
     return;
   }
+
+  const customLogDir = values['log-dir'] ? resolve(values['log-dir']) : undefined;
 
   if (values['refresh-models']) {
     await defaultModelRegistry.refreshCloudCatalog();
@@ -73,12 +83,25 @@ async function main() {
     return;
   }
 
+  if (values['list-sessions']) {
+    await printSavedSessions(customLogDir, values.cwd ? resolve(values.cwd) : undefined);
+    return;
+  }
+
   const reasoningEffort = parseReasoningEffortFlag(values['reasoning-effort']);
 
-  // 归一化工作区路径、校验目录存在并加载可选 skills/ 目录
-  const cwd = resolve(values.cwd);
-  if (!(await stat(cwd)).isDirectory()) throw new Error('Expected a workspace directory');
+  // 若指定 --resume，由 logger 特性层一站式完成解析、加载、分叉与水合准备；未显式传 --cwd 时优先沿用原工作区
+  const resumedFeature: ResumedSessionFeature | undefined =
+    values.resume !== undefined
+      ? await createSessionResumeFeature({
+          target: values.resume,
+          logDir: customLogDir,
+          cwd: resolve(values.cwd ?? '.'),
+          fork: values.fork,
+        })
+      : undefined;
 
+  const cwd = await resolveWorkspaceCwd(values.cwd, resumedFeature?.savedCwd);
   const maxSteps = parseMaxSteps(values['max-steps']);
   const skillDirs = values['no-skills']
     ? []
@@ -86,10 +109,13 @@ async function main() {
       ? [resolve(values.skills)]
       : [REPO_SKILLS_DIR, resolve(cwd, 'skills')];
   const skills = skillDirs.length > 0 ? await loadSkillsFromDirs(skillDirs) : [];
-  const logger = createJsonlLoggerFeature({
-    cwd,
-    ...(values['log-dir'] ? { logDir: resolve(values['log-dir']) } : {}),
-  });
+
+  const logger =
+    resumedFeature ??
+    createJsonlLoggerFeature({
+      cwd,
+      ...(customLogDir ? { logDir: customLogDir } : {}),
+    });
   const checklist = createChecklistFeature({
     onChange: printCliChecklistUpdate,
   });
@@ -101,11 +127,13 @@ async function main() {
     : values['preserve-reasoning']
       ? true
       : undefined;
+  const effectiveModelRef =
+    values.model ?? resolveRegisteredModelRef(resumedFeature?.savedModel);
 
   const consumer = new ConsoleStreamConsumer();
   const sessionOptions: AgentSessionOptions = {
     cwd,
-    ...(values.model ? { model: values.model } : {}),
+    ...(effectiveModelRef ? { model: effectiveModelRef } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(preserveReasoning !== undefined ? { preserveReasoning } : {}),
     maxSteps,
@@ -113,6 +141,16 @@ async function main() {
     streamConsumer: consumer,
     features,
   };
+
+  if (resumedFeature) {
+    const { loaded, forked } = resumedFeature;
+    const modeLabel = forked ? 'forked' : 'resumed';
+    const corruptNote =
+      loaded.corruptedLines > 0 ? `, skipped ${loaded.corruptedLines} corrupted line(s)` : '';
+    console.error(
+      `[myHelper] ${modeLabel} session ${loaded.id} (${loaded.summary.turns} turns, ${loaded.summary.steps} steps${corruptNote}) -> ${logger.filePath}`
+    );
+  }
 
   const oneShotPrompt = values['prompt-file']
     ? await readFile(resolve(values['prompt-file']), 'utf8')
@@ -136,6 +174,21 @@ async function main() {
       logger.filePath
     );
   }
+}
+
+/** 校验并返回最终工作区目录（恢复会话且未显式指定 `--cwd` 时若原目录仍存在则自动沿用）。 */
+async function resolveWorkspaceCwd(explicitCwd?: string, savedCwd?: string): Promise<string> {
+  if (!explicitCwd && savedCwd) {
+    try {
+      const candidate = resolve(savedCwd);
+      if ((await stat(candidate)).isDirectory()) return candidate;
+    } catch {
+      // 原工作区已被移动或删除时安全回退当前目录
+    }
+  }
+  const cwd = resolve(explicitCwd ?? '.');
+  if (!(await stat(cwd)).isDirectory()) throw new Error('Expected a workspace directory');
+  return cwd;
 }
 
 /** 单次模式：创建会话、发送一条外部 user.message 触发一轮大循环并在完成后自动关闭。 */
@@ -231,6 +284,27 @@ async function runInteractiveLoop(
     rl.close();
     await session.close();
   }
+}
+
+/** 列出磁盘上可恢复的历史会话清单（按最近活跃时间倒序）。 */
+async function printSavedSessions(logDir?: string, cwd?: string): Promise<void> {
+  const sessions = await listSavedSessions({ logDir, cwd, limit: 20 });
+  if (sessions.length === 0) {
+    console.log('No saved sessions found.');
+    return;
+  }
+
+  console.log(`Saved sessions (${sessions.length}):\n`);
+  for (const s of sessions) {
+    const time = new Date(s.updatedAt).toLocaleString();
+    const model = s.model || 'unknown';
+    console.log(
+      `  ${s.id}  [${time}]  turns=${s.turns} steps=${s.steps}  model=${model}`
+    );
+    console.log(`    cwd: ${s.cwd || '(unknown)'}`);
+    console.log(`    msg: ${s.firstUserMessage}`);
+  }
+  console.log('\nResume with: npm run agent -- --resume=<id|last> [--fork]');
 }
 
 /** 列出当前所有已配置的云端商业模型与本地部署模型（含窗口大小与思考档位）。 */

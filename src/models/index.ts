@@ -37,5 +37,21 @@ export {
   ModelRegistry,
   parseModelRef,
 } from './registry.ts';
+export {
+  createDefaultModelRegistry,
+  DEFAULT_COMPACT_RESERVE_TOKENS,
+  DEFAULT_MODEL_ID,
+  DEFAULT_MODEL_REF,
+  DEFAULT_PROVIDER_ID,
+  DEFAULT_REASONING_EFFORT,
+  defaultLanguageModel,
+  defaultModel,
+  defaultModelRegistry,
+  localModel,
+  parseReasoningEffort,
+  resolveRegisteredModelRef,
+  resolveSessionModel,
+} from './runtime.ts';
 export type * from './type/catalog.ts';
 export type * from './type/config.ts';
+export type * from './type/provider.ts';

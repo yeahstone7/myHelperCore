@@ -7,6 +7,7 @@ import {
   Editor,
   Key,
   Loader,
+  Markdown,
   matchesKey,
   ProcessTerminal,
   Spacer,
@@ -14,28 +15,35 @@ import {
   TuiMainScreen,
   type SlashCommand,
 } from '@earendil-works/pi-tui';
-import { createAgentSession } from '../core/agent.ts';
 import type {
   AgentFeature,
   AgentRunResult,
-  AgentSession,
   ContextCompactedEvent,
   ModelDescriptor,
   ReasoningEffort,
   Unsubscribe,
 } from '../core/contract/index.ts';
 import { requestedCalls } from '../core/shared/metrics.ts';
+import { createChecklistFeature } from '../features/checklist/index.ts';
+import {
+  createJsonlLoggerFeature,
+  createSessionResumeFeature,
+  extractTranscriptReplayEntries,
+  listSavedSessions,
+  type LoadedSessionLog,
+  type ResumedSessionFeature,
+} from '../features/logger/index.ts';
+import { createSkillFeature, loadSkillsFromDirs, type SkillSpec } from '../features/skill/index.ts';
 import {
   defaultModel,
   defaultModelRegistry,
   parseReasoningEffort,
-} from '../core/shared/model.ts';
-import { createChecklistFeature } from '../features/checklist/index.ts';
-import { createJsonlLoggerFeature } from '../features/logger/index.ts';
-import { createSkillFeature, loadSkillsFromDirs, type SkillSpec } from '../features/skill/index.ts';
+  resolveRegisteredModelRef,
+} from '../models/index.ts';
+import { createAgentSession, type AgentSession } from '../session/index.ts';
 import { ChecklistPanel } from './checklist-panel.ts';
 import { PiTuiStreamConsumer } from './stream-consumer.ts';
-import { createEditorTheme, styles } from './theme.ts';
+import { createEditorTheme, createMarkdownTheme, styles } from './theme.ts';
 import type { PiTuiAppOptions, TuiRuntimeStats } from './type/tui.ts';
 
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../../skills', import.meta.url));
@@ -76,16 +84,18 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     onStatus: (message) => activeLoader?.setMessage(message),
   });
 
-  // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear 与 /model 切换时重建会话）
+  // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear、/model 与 /resume 恢复重建会话）
   let activeModelRef: string | undefined = options.model;
   let activeReasoningEffort: ReasoningEffort | undefined = options.reasoningEffort;
   let activeModelDescriptor: ModelDescriptor = defaultModel.toDescriptor();
   let logFilePath = '';
   let unsubCompacted: Unsubscribe | null = null;
-  const openSession = async () => {
+  const markdownTheme = createMarkdownTheme();
+
+  const openSession = async (resumedFeature?: ResumedSessionFeature) => {
     unsubCompacted?.();
     checklistPanel.clear();
-    const logger = createJsonlLoggerFeature({ cwd });
+    const logger = resumedFeature ?? createJsonlLoggerFeature({ cwd });
     const checklist = createChecklistFeature({
       onChange: ({ items, counts, closed }) => checklistPanel.update(items, counts, closed),
     });
@@ -93,9 +103,12 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     const features: AgentFeature[] = [logger, checklist];
     if (skills.length > 0) features.push(createSkillFeature(skills));
 
+    const effectiveModelRef =
+      activeModelRef ?? resolveRegisteredModelRef(resumedFeature?.savedModel);
+
     const next = await sessionFactory({
       cwd,
-      ...(activeModelRef ? { model: activeModelRef } : {}),
+      ...(effectiveModelRef ? { model: effectiveModelRef } : {}),
       ...(activeReasoningEffort ? { reasoningEffort: activeReasoningEffort } : {}),
       maxSteps: options.maxSteps,
       streamConsumer,
@@ -112,7 +125,19 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     });
     return next;
   };
-  let session: AgentSession = await openSession();
+
+  let initialResumeFeature: ResumedSessionFeature | undefined;
+  if (options.resume !== undefined) {
+    initialResumeFeature = await createSessionResumeFeature({
+      target: options.resume,
+      cwd,
+      fork: options.fork,
+    });
+    stats.turns = initialResumeFeature.loaded.summary.turns;
+    stats.totalTokens = initialResumeFeature.loaded.summary.totalTokens;
+  }
+
+  let session: AgentSession = await openSession(initialResumeFeature);
 
   // 组装根界面布局：历史对话流 -> 实时任务清单卡片 -> 动态加载条 -> 多行输入框 -> 底部状态栏
   tui.addChild(transcript);
@@ -125,12 +150,50 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
   const renderHeader = () => {
     transcript.addChild(buildBannerBox(cwd, skills, logFilePath, activeModelDescriptor));
   };
+  const renderResumedTranscript = (loaded: LoadedSessionLog, forked: boolean) => {
+    const modeLabel = forked ? 'Forked from' : 'Resumed';
+    const corruptNote =
+      loaded.corruptedLines > 0 ? ` · skipped ${loaded.corruptedLines} corrupted line(s)` : '';
+    transcript.addChild(new Spacer(1));
+    transcript.addChild(
+      new Text(
+        styles.cyan(
+          `↺ ${modeLabel} session ${loaded.id} (${loaded.summary.turns} turns · ${loaded.summary.steps} steps${corruptNote})`
+        ),
+        1,
+        0
+      )
+    );
+    const allEntries = extractTranscriptReplayEntries(loaded.events);
+    const maxPreviewEntries = 40;
+    const omitted = Math.max(0, allEntries.length - maxPreviewEntries);
+    const visibleEntries = omitted > 0 ? allEntries.slice(-maxPreviewEntries) : allEntries;
+    if (omitted > 0) {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(
+        new Text(styles.gray(`… ${omitted} earlier transcript entries omitted from display (all context restored)`), 1, 0)
+      );
+    }
+    for (const item of visibleEntries) {
+      transcript.addChild(new Spacer(1));
+      if (item.kind === 'user') {
+        transcript.addChild(buildUserBox(item.text));
+      } else if (item.kind === 'compaction') {
+        transcript.addChild(new Text(styles.cyan(`⚡ ${item.text}`), 1, 0));
+      } else {
+        transcript.addChild(new Markdown(item.text, 1, 0, markdownTheme));
+      }
+    }
+  };
   const updateStatusBar = () => {
     statusBar.setText(formatStatusBar(cwd, stats, activeModelDescriptor));
     tui.requestRender();
   };
 
   renderHeader();
+  if (initialResumeFeature) {
+    renderResumedTranscript(initialResumeFeature.loaded, initialResumeFeature.forked);
+  }
   updateStatusBar();
 
   // 2. 绑定退出 Promise，处理 Ctrl+C / 空编辑器 Ctrl+D / /exit 的优雅收尾
@@ -214,6 +277,12 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     if (cmd === '/model') {
       const args = command.slice(cmd.length).trim();
       await handleModelCommand(args);
+      return;
+    }
+
+    if (cmd === '/resume') {
+      const args = command.slice(cmd.length).trim();
+      await handleResumeCommand(args);
       return;
     }
 
@@ -344,6 +413,56 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     }
   }
 
+  /** 处理 `/resume` 斜杠命令：列出磁盘历史会话或从指定 `.jsonl` 恢复会话并重绘历史对话流。 */
+  async function handleResumeCommand(rawArgs: string): Promise<void> {
+    if (!rawArgs || rawArgs === 'all') {
+      const listAll = rawArgs === 'all';
+      const sessions = await listSavedSessions({
+        ...(listAll ? {} : { cwd }),
+        excludeFilePath: logFilePath,
+        limit: 12,
+      });
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(formatSavedSessionsText(sessions, listAll ? undefined : cwd), 1, 0));
+      tui.requestRender();
+      return;
+    }
+
+    const tokens = rawArgs.split(/\s+/);
+    const fork = tokens.includes('--fork');
+    const target = tokens.find((t) => t !== '--fork') ?? 'last';
+
+    busy = true;
+    editor.disableSubmit = true;
+    try {
+      const resumedFeature = await createSessionResumeFeature({
+        target,
+        cwd,
+        fork,
+        excludeFilePath: logFilePath,
+      });
+      await session.close();
+      transcript.clear();
+      // 未在启动参数显式锁定模型/思考强度时，允许恢复的会话沿用原历史模型与默认策略
+      activeModelRef = options.model;
+      activeReasoningEffort = options.reasoningEffort;
+      stats.turns = resumedFeature.loaded.summary.turns;
+      stats.totalTokens = resumedFeature.loaded.summary.totalTokens;
+      session = await openSession(resumedFeature);
+      renderHeader();
+      renderResumedTranscript(resumedFeature.loaded, resumedFeature.forked);
+      updateStatusBar();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(styles.boldRed(`✗ Resume error: ${message}`), 1, 0));
+      tui.requestRender();
+    } finally {
+      busy = false;
+      editor.disableSubmit = false;
+    }
+  }
+
   /** 触发一次手动上下文压缩并展示加载状态或空操作/错误反馈。 */
   async function runCompact(focus?: string): Promise<void> {
     if (!session.compact) {
@@ -450,7 +569,7 @@ function buildBannerBox(
     styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),
     styles.gray(`log: ${displayLog}`),
     styles.gray(
-      'Enter send · Shift+Enter newline · Esc stop · @ files · /model /help /skills /compact /log /clear /exit · Ctrl+C quit'
+      'Enter send · Shift+Enter newline · Esc stop · @ files · /model /resume /help /skills /compact /log /clear /exit · Ctrl+C quit'
     ),
   ];
   box.addChild(new Text(lines.join('\n'), 0, 0));
@@ -501,6 +620,7 @@ function stopLoader(loaderSlot: Container, loader: Loader | null): void {
 function buildSlashCommands(): SlashCommand[] {
   return [
     { name: 'model', description: 'List or switch cloud/local model (/model [provider/id [effort]|refresh])' },
+    { name: 'resume', description: 'List or restore a saved session from disk (/resume [last|id|all] [--fork])' },
     { name: 'help', description: 'Show keyboard shortcuts and slash commands' },
     { name: 'skills', description: 'List loaded skills from skills/ directories' },
     { name: 'compact', description: 'Compact history into a handoff summary (optional focus)' },
@@ -519,6 +639,7 @@ function formatHelpText(): string {
     `${styles.cyan('Esc')}             Abort active turn / tool`,
     `${styles.cyan('@<query>')}        Fuzzy file picker in workspace`,
     `${styles.cyan('/model [ref]')}    List, refresh, or switch cloud/local model`,
+    `${styles.cyan('/resume [id]')}    List or restore a saved session from disk (add --fork to branch)`,
     `${styles.cyan('/skills')}         List loaded skills`,
     `${styles.cyan('/compact [focus]')} Compact history via Cache-Safe Fork`,
     `${styles.cyan('/log')}            Show JSONL session log path`,
@@ -571,6 +692,35 @@ async function formatModelsListText(active: ModelDescriptor, refresh: boolean): 
     }
   }
 
+  return lines.join('\n');
+}
+
+/** 格式化 `/resume` 磁盘历史会话列表文本。 */
+function formatSavedSessionsText(
+  sessions: readonly Awaited<ReturnType<typeof listSavedSessions>>[number][],
+  scopedCwd?: string
+): string {
+  if (sessions.length === 0) {
+    return scopedCwd
+      ? styles.gray(`No saved sessions found for ${scopedCwd}. Try \`/resume all\` to list all workspaces.`)
+      : styles.gray('No saved sessions found under ~/.myhelper/logs.');
+  }
+  const heading = scopedCwd
+    ? `Saved sessions for ${path.basename(scopedCwd)} (${sessions.length})`
+    : `Saved sessions across all workspaces (${sessions.length})`;
+  const lines = [
+    styles.boldCyan(heading),
+    styles.gray('Restore with `/resume <id|last>` (append `--fork` to branch a new log file).'),
+  ];
+  for (const s of sessions) {
+    const time = new Date(s.updatedAt).toLocaleString();
+    const model = s.model || 'unknown';
+    lines.push(
+      '',
+      `  ${styles.bold(s.id)} ${styles.gray(`[${time}] · ${s.turns} turns · ${model}`)}`,
+      `    ${styles.gray(s.firstUserMessage)}`
+    );
+  }
   return lines.join('\n');
 }
 

@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAgentSession } from '../src/core/agent.ts';
 import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type { AgentProducer, AgentRunResult } from '../src/core/contract/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
-import { AgentSessionRuntime } from '../src/core/session/agent-session.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { DefaultAgentRuntime } from '../src/core/runtime.ts';
+import { localModel } from '../src/models/index.ts';
 import { createSkillFeature } from '../src/features/skill/index.ts';
+import { AgentSessionRuntime, createAgentSession } from '../src/session/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;
@@ -228,13 +228,16 @@ test('AgentSessionRuntime serializes concurrent external user.message events in 
     },
   };
 
-  const session = new AgentSessionRuntime({
+  const runtime = new DefaultAgentRuntime({
     bus,
     context,
     consumer: { consume() {} },
     producer: mockProducer,
+    modelName: 'mock',
+    cwd: '.',
     onClose: () => detach(),
   });
+  const session = new AgentSessionRuntime({ runtime });
 
   const [r1, r2] = await Promise.all([
     session.send({ prompt: 'first' }),

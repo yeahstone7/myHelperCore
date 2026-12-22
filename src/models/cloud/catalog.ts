@@ -7,7 +7,7 @@ import type {
   ModelCost,
   ProviderProtocol,
   ReasoningEffort,
-} from '../../contract/index.ts';
+} from '../../core/contract/index.ts';
 import type {
   ModelsDevCacheEnvelope,
   ModelsDevCatalogData,

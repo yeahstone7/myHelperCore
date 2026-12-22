@@ -10,25 +10,30 @@
 
 ## 2. 目录与文件组织规范
 
-### 2.1 三段分层目录（Core 内核 / 可插拔 Features / CLI 外壳）
-- **`src/core/`（Core 引擎本体）**：高内聚内核目录，严禁硬编码具体上层业务特性。内部仅包含顶层装配入口 `agent.ts` 与子目录 `contract/`、`event/`、`context/`、`producer/`、`session/`、`consumer/`、`shared/`，保证同级目录无单向平级引用。
-- **`src/features/`（可插拔特性层）**：上层业务扩展插件目录（如 `src/features/skill/`，以及未来的 `memory/`、`mcp/`、`todo/`），全部面向 `src/core/contract/` 编程，整目录删掉后 Core 零改动可编译运行。
-- **`src/index.ts`（CLI 外壳）**：最外层应用入口，负责拼装 `src/core/` 与 `src/features/` 并加载 `skills/` 目录。
+### 2.1 四段分层目录（Core 内核 / 编排层 / 外围生态 / 入口外壳）
+- **`src/core/`（极简纯单次执行内核）**：高内聚内核目录，严禁硬编码具体上层业务特性、交互会话状态机与外围供应商发现逻辑。内部仅包含顶层装配入口 `agent.ts`、默认执行容器 `runtime.ts`（`DefaultAgentRuntime`）与子目录 `contract/`、`event/`、`context/`、`producer/`、`consumer/`、`shared/`、`type/`，保证同级子目录无横向引用。
+- **`src/session/`（交互式多轮会话编排层）**：平级于 `core/` 的多轮对话编排器，组合持有 `AgentRuntime`，实现 5 态显式状态机、FIFO 串行队列、`followUp/steer/interrupt` 分流并向开放事件总线注册 `session.started` / `session.ended`。
+- **`src/workflow/`（极简 DAG 工作流编排层）**：平级于 `core/` 与 `session/` 的有向无环图编排器，提供拓扑/环路校验、动态并发调度、条件边/菱形汇合、`createAgentNode()`（直连 `AgentRuntime`，零依赖 `src/session/`）与 `workflow.*` 扩展事件。
+- **`src/models/`（独立模型与供应商接入层）**：平级于 `core/` 的外围模型层（`BaseProvider` / `BaseModel`、云端 `models.dev` 实时目录、本地 `oMLX`/`Ollama`/OpenAI 兼容探测与 `ModelRegistry`），仅依赖 `src/core/contract/` 与 `src/core/shared/paths.ts`。
+- **`src/features/`（可插拔特性层）**：上层业务扩展插件目录（如 `src/features/logger/`、`src/features/skill/`、`src/features/checklist/`），全部面向 `src/core/contract/` 编程，整目录删掉后 Core 零改动可编译运行。
+- **`src/index.ts` / `src/tui/`（CLI 与 TUI 外壳）**：最外层应用入口，负责拼装 `src/session/`、`src/models/` 与 `src/features/` 并加载 `skills/` 目录。
 
 ### 2.2 全局契约放 `src/core/contract/`，局部类型放同目录 `type/`
 - **全局跨层契约（`src/core/contract/`）**：所有跨层、跨场景通用的核心抽象接口与公共类型统一放 `src/core/contract/`（含架构规范文档 `src/core/contract/README.md` 与聚合入口 `src/core/contract/index.ts`），零运行时代码、零外部实现依赖。
-- **局部实现类型（`<module>/type/`）**：仅属于某个具体实现的构造配置或内部协议类型放到同级目录的 `type/` 文件夹下（如 `src/core/event/type/`、`src/core/context/type/`、`src/core/producer/type/`、`src/core/session/type/`、`src/core/consumer/type/`、`src/core/consumer/sandbox/type/`、`src/features/skill/type/`、`base/type/`）。
+- **局部实现类型（`<module>/type/`）**：仅属于某个具体实现的构造配置或内部协议类型放到同级目录的 `type/` 文件夹下（如 `src/core/type/`、`src/core/event/type/`、`src/core/context/type/`、`src/core/producer/type/`、`src/core/consumer/type/`、`src/core/consumer/sandbox/type/`、`src/session/type/`、`src/workflow/type/`、`src/features/skill/type/`、`base/type/`）。
 - 契约与 `type/` 目录下均只放纯类型声明，不放运行时函数实现；引用类型时统一使用 `import type { ... }`。
 
 ### 2.3 四层契约解耦与可插拔特性（事件源 / 原材料 / 生产 / 消费 + Features）
 - 详细架构、闭环时序、契约不变式与多场景扩展指南见 `src/core/contract/README.md`。
-- `src/core/event/`（事件源层）：定义通用领域事件 Zod Schema（`schema.ts`）与 `InMemoryEventBus`（`bus.ts`），支持 `await emit` 同步屏障与按类型订阅，仅向内依赖 `src/core/contract/`。
-- `src/core/context/`（原材料层）：实现 `AgentContext`（`snippet-context.ts`、`code-mode.ts`），主动 `attach(eventSource)` 订阅领域事件并聚合为 `ContextSnippet[]`（含指令、消息、轮次与通用 `BlockSnippet`），在 `prepare()` 时按 `instruction` / `timeline` 槽位投影渲染，仅向内依赖 `src/core/contract/`。
-- `src/core/producer/`（生产层）：实现 `AgentProducer`，内置单次大循环内的 ReAct 小循环、单步流式推理与指标汇总，订阅 `tool.completed` 统计并向总线发射 `model.step.completed` / `run.completed`，仅向内依赖 `src/core/contract/`。
-- `src/core/session/`（会话大循环层）：实现 `AgentSession`（`agent-session.ts`），订阅外部 `user.message` 事件并通过 FIFO 串行队列依次唤醒生产小循环，跨多轮大循环保留上下文、沙箱与特性状态，关闭时发射 `session.ended` 统一收尾，仅向内依赖 `src/core/contract/`。
+- `src/core/event/`（事件源层）：定义 7 个纯内核领域事件 Zod Schema（`schema.ts`）与开放式 `InMemoryEventBus`（`bus.ts`，支持 `registerEventValidator` 动态注册外层 `session.*` / `workflow.*` 扩展事件），支持 `await emit` 同步屏障与按类型订阅，仅向内依赖 `src/core/contract/`。
+- `src/core/context/`（原材料层）：实现 `AgentContext`（`snippet-context.ts`、`frozen-prefix-context.ts`、`code-mode.ts`），仅订阅纯内核事件（零 `session` 依赖），将指令、消息、轮次与通用 `BlockSnippet` 聚合为 `ContextSnippet[]`，在 `prepare()` 时按 `instruction` / `timeline` 槽位投影渲染，仅向内依赖 `src/core/contract/`。
+- `src/core/producer/`（生产层）：实现 `AgentProducer` 与 `CompactionProducer`，内置单次 ReAct 小循环、单步流式推理与指标汇总，订阅 `tool.completed` 统计并向总线发射 `model.step.completed` / `run.completed`，仅向内依赖 `src/core/contract/`。
+- `src/core/runtime.ts` & `src/core/agent.ts`（执行容器与单次装配）：`DefaultAgentRuntime`（`createAgentRuntime()`）统一组装四层内核、高水位自动压缩与全部 `features`（含静默水合），提供 `run()` / `compact()` / `close()` 供 `src/session/`、`src/workflow/` 或单次 `runAgent()` 直接组合持有。
+- `src/session/`（会话编排层）：组合持有 `AgentRuntime`，实现 `AgentSession`（`agent-session.ts`），维护 5 态显式状态机与 FIFO 串行队列、支持 `followUp/steer/interrupt` 投递分流，并注册发射 `session.started` / `session.ended`。
+- `src/workflow/`（DAG 工作流编排层）：提供 `DagWorkflow` / `runDagWorkflow` / `validateDagGraph` 与直连 `AgentRuntime` 的 `createAgentNode()`，注册发射 `workflow.*` 扩展事件，零依赖 `src/session/`。
 - `src/core/consumer/`（消费层）：实现 `StreamConsumer`，承接一切由模型输出驱动的副作用（终端展示 `console.ts`、组合广播 `composite.ts`、工具调用 `tool-call.ts`、`run_js` 代码执行 `run-js.ts` 及隔离沙箱 `sandbox/`），通过 `EventEmitter` 发射 `tool.completed` 领域事件，仅向内依赖 `src/core/contract/`（沙箱桥接可引用 `src/core/shared/tools.ts`）。
-- `src/core/shared/`（Core 基础共享设施）：放置被多个模块或装配入口共用的无状态基础设施（`feature-host.ts`、`tools.ts`、`model.ts`、`metrics.ts`），仅依赖 `src/core/contract/`。
-- 四层及 `src/features/*` 之间**严格零横向依赖**；装配入口（`src/core/agent.ts`、`base/agent.ts` 或未来新场景入口）负责拼装四层与 `features` 并在 `finally` 中统一 `flush` / `close` / 逆序解绑收尾。
+- `src/core/shared/`（Core 基础共享设施）：放置被多个模块或装配入口共用的无状态基础设施（`feature-host.ts`、`tools.ts`、`paths.ts`、`metrics.ts`），仅依赖 `src/core/contract/`。
+- 四层及 `src/features/*`、`src/session/`、`src/workflow/` 之间**严格零横向依赖**；装配入口（`src/core/agent.ts`、`src/session/index.ts`、`src/workflow/agent-node.ts`、`base/agent.ts`）负责拼装内核与 `features` 并在 `finally` 中统一 `close()` 释放。
 
 ### 2.4 定义类文件（工具原语、共享方法、模型配置等）
 - 如 `src/core/shared/*` 及 `src/core/{event,context,consumer}/`、`src/features/*` 下的实现文件。

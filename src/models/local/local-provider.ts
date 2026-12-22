@@ -1,10 +1,6 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { LanguageModel } from 'ai';
-import type {
-  ListProviderModelsOptions,
-  ModelCallOptions,
-  ProviderHealth,
-} from '../../contract/index.ts';
+import type { ModelCallOptions } from '../../core/contract/index.ts';
 import {
   BaseModel,
   BaseProvider,
@@ -13,6 +9,7 @@ import {
   stripAssistantReasoningFromBody,
 } from '../base.ts';
 import type { BaseModelInit, LocalProviderOptions, ModelMetadataOverride } from '../type/config.ts';
+import type { ListProviderModelsOptions, ProviderHealth } from '../type/provider.ts';
 
 const DEFAULT_LOCAL_CONTEXT_WINDOW = 131_072;
 const DEFAULT_LOCAL_DISCOVERY_TIMEOUT_MS = 3_000;

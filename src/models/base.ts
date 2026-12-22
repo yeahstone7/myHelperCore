@@ -1,6 +1,5 @@
 import type { LanguageModel } from 'ai';
 import type {
-  ListProviderModelsOptions,
   ModelCallOptions,
   ModelCapabilities,
   ModelContract,
@@ -9,12 +8,15 @@ import type {
   ModelDescriptor,
   ModelExecutionConfig,
   ModelLimits,
-  ModelProviderContract,
   ModelProviderOptions,
-  ProviderHealth,
   ProviderProtocol,
-} from '../contract/index.ts';
+} from '../core/contract/index.ts';
 import type { BaseModelInit, BaseProviderInit } from './type/config.ts';
+import type {
+  ListProviderModelsOptions,
+  ModelProviderContract,
+  ProviderHealth,
+} from './type/provider.ts';
 
 /**
  * 标准模型抽象基类：

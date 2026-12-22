@@ -1,10 +1,7 @@
 import type { Box, Container, Text, TUI } from '@earendil-works/pi-tui';
-import type {
-  AgentSession,
-  AgentSessionOptions,
-  ReasoningEffort,
-} from '../../core/contract/index.ts';
+import type { ReasoningEffort } from '../../core/contract/index.ts';
 import type { SkillSpec } from '../../features/skill/index.ts';
+import type { AgentSession, AgentSessionOptions } from '../../session/index.ts';
 
 /** 启动 pi-tui 交互界面的配置参数。 */
 export interface PiTuiAppOptions {
@@ -13,6 +10,10 @@ export interface PiTuiAppOptions {
   model?: string;
   /** 可选：覆盖启动时的思考强度档位（如 `high`）。 */
   reasoningEffort?: ReasoningEffort;
+  /** 可选：启动时从磁盘恢复的会话目标（`last` / 会话 ID / `.jsonl` 路径）。 */
+  resume?: string;
+  /** 可选：配合 `resume` 使用，为 true 时分叉到新 `.jsonl` 文件而非续写原文件。 */
+  fork?: boolean;
   /** 可选：指定自定义 skills 目录（省略时自动加载仓库 skills/ 与工作区 <cwd>/skills/）。 */
   skillsDir?: string;
   /** 单次大循环最大推理轮次，默认 40。 */

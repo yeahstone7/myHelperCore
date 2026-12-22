@@ -6,7 +6,7 @@ import type {
   ModelLimits,
   ProviderProtocol,
   ReasoningEffort,
-} from '../../contract/index.ts';
+} from '../../core/contract/index.ts';
 import type { ModelsDevCatalog } from '../cloud/catalog.ts';
 
 /** `BaseModel` 抽象基类的初始化元数据载体。 */

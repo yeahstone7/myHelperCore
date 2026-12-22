@@ -411,3 +411,83 @@ test('FrozenPrefixContext freezes system prefix and appends semantic diffs for i
 
   detach();
 });
+
+test('SnippetContext updates raw instruction:base via tagless snippet.upserted and InMemoryEventBus supports custom extension validators', async () => {
+  const bus = new InMemoryEventBus();
+  const ctx = new SnippetContext({ instructions: 'Initial instructions.', tools: {} });
+  const detach = ctx.attach(bus);
+
+  // 无 tag 的 instruction 槽位 snippet.upserted 原地更新裸指令文本（不包 XML 标签）
+  await bus.emit({
+    type: 'snippet.upserted',
+    source: 'system',
+    timestamp: 10,
+    payload: {
+      id: 'instruction:base',
+      slot: 'instruction',
+      content: 'Hydrated historical instructions.',
+    },
+  });
+
+  const material = ctx.prepare(0);
+  assert.equal(material.instructions, 'Hydrated historical instructions.');
+  assert.equal(ctx.getSnippets()[0]?.kind, 'instruction');
+
+  // timeline 槽位省略 tag 时应被 Schema 严格拒绝
+  await assert.rejects(
+    bus.emit({
+      type: 'snippet.upserted',
+      source: 'feature',
+      timestamp: 11,
+      payload: { id: 'bad:timeline', slot: 'timeline', content: 'missing tag' },
+    }),
+    /Invalid/i
+  );
+
+  // 开放扩展事件：未注册前拒发，注册自定义校验器后可正常校验并派发
+  await assert.rejects(
+    bus.emit({
+      type: 'custom.ping',
+      source: 'system',
+      timestamp: 12,
+      payload: { seq: 1 },
+    }),
+    /Invalid/i
+  );
+
+  bus.registerEventValidator('custom.ping', (raw) => {
+    const evt = raw as { type: 'custom.ping'; source: 'system'; timestamp: number; payload: { seq: unknown } };
+    if (typeof evt.payload.seq !== 'number') {
+      throw new Error('Invalid custom.ping: seq must be number');
+    }
+    return evt as { type: 'custom.ping'; source: 'system'; timestamp: number; payload: { seq: number } };
+  });
+
+  const received: number[] = [];
+  bus.on<{ type: 'custom.ping'; source: 'system'; timestamp: number; payload: { seq: number } }>(
+    'custom.ping',
+    (event) => {
+      received.push(event.payload.seq);
+    }
+  );
+
+  await bus.emit({
+    type: 'custom.ping',
+    source: 'system',
+    timestamp: 13,
+    payload: { seq: 42 },
+  });
+  assert.deepEqual(received, [42]);
+
+  await assert.rejects(
+    bus.emit({
+      type: 'custom.ping',
+      source: 'system',
+      timestamp: 14,
+      payload: { seq: 'not-a-number' },
+    }),
+    /Invalid/i
+  );
+
+  detach();
+});

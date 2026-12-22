@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runAgent } from '../src/core/agent.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { localModel } from '../src/models/index.ts';
 import {
   createSkillFeature,
   loadSkillsFromDir,

@@ -1,10 +1,5 @@
 import type { LanguageModel } from 'ai';
-import type {
-  ListProviderModelsOptions,
-  ModelCallOptions,
-  ModelProviderOptions,
-  ProviderHealth,
-} from '../../contract/index.ts';
+import type { ModelCallOptions, ModelProviderOptions } from '../../core/contract/index.ts';
 import { BaseModel, BaseProvider, cleanCallOptions, normalizeBaseURL } from '../base.ts';
 import type { ModelsDevModelEntry, ModelsDevProviderEntry } from '../type/catalog.ts';
 import type {
@@ -13,6 +8,7 @@ import type {
   CloudProviderOptions,
   ModelMetadataOverride,
 } from '../type/config.ts';
+import type { ListProviderModelsOptions, ProviderHealth } from '../type/provider.ts';
 import { buildCloudProviderOptions, createCloudLanguageModel } from './adapters.ts';
 import { convertCatalogEntryToModelInit, ModelsDevCatalog, resolveProtocolFromNpm } from './catalog.ts';
 

@@ -1,32 +1,54 @@
+import { DEFAULT_COMPACT_RESERVE_TOKENS, resolveSessionModel } from '../models/index.ts';
 import { CompositeStreamConsumer } from './consumer/composite.ts';
 import { RunJsConsumer } from './consumer/run-js.ts';
 import { createCodeModeContext } from './context/code-mode.ts';
 import type {
   AgentRunResult,
-  AgentSession,
-  AgentSessionOptions,
+  AgentRuntime,
+  AgentRuntimeOptions,
   RunAgentOptions,
   StreamConsumer,
 } from './contract/index.ts';
 import { InMemoryEventBus } from './event/bus.ts';
 import { AiSdkAgentProducer } from './producer/agent-loop.ts';
 import { AiSdkCompactionProducer } from './producer/compaction.ts';
-import { AgentSessionRuntime } from './session/agent-session.ts';
-import { attachFeatures, collectFeatureTools } from './shared/feature-host.ts';
+import { DefaultAgentRuntime } from './runtime.ts';
 import {
-  DEFAULT_COMPACT_RESERVE_TOKENS,
-  resolveSessionModel,
-} from './shared/model.ts';
+  attachFeatures,
+  collectFeatureInitialEvents,
+  collectFeatureTools,
+  hydrateContextFromEvents,
+} from './shared/feature-host.ts';
+
+export { DefaultAgentRuntime } from './runtime.ts';
 
 /**
- * 创建长驻 Code-Mode 会话（外部事件驱动的大循环）：
- * 装配四层模块、独立上下文压缩生产器与可插拔特性（features），持续监听 `user.message` 事件并串行触发小循环推理，
- * 调用方可在多轮交互结束后通过 `session.close()` 统一冲刷输出、释放沙箱并解绑全部订阅。
+ * 创建底层可复用 Code-Mode 执行容器（AgentRuntime）：
+ * 装配四层内核、独立上下文压缩生产器与可插拔特性（features），不绑定任何上层编排状态机；
+ * 若任意特性通过 `getInitialEvents()` 提供纯核心历史事件，将在挂载活跃总线前静默水合上下文并续接单调序号。
+ * 主流程：createBus/Context -> hydrateInitialEvents? -> resolveModel -> createConsumer/Producer/Compactor -> attachFeatures -> DefaultAgentRuntime。
  */
-export async function createAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
+export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<AgentRuntime> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 解析本会话标准模型与执行配置，建立强类型 EventBus、收集领域工具并绑定上下文订阅
+  // 1. 建立 EventBus 与原材料层；若特性提供初始事件流，先经独立临时总线静默水合再挂载活跃总线
+  const eventBus = options.eventBus ?? new InMemoryEventBus();
+  const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
+  const context = createCodeModeContext({ ...options, extraTools });
+  const initialBaseSnippet = context.getSnippets().find((s) => s.id === 'instruction:base');
+  const freshBaseInstructions =
+    initialBaseSnippet?.kind === 'instruction' ? initialBaseSnippet.content : '';
+
+  const initialEvents = await collectFeatureInitialEvents(features);
+  const hydrated =
+    initialEvents.length > 0
+      ? await hydrateContextFromEvents(
+          context,
+          initialEvents,
+          new InMemoryEventBus({ recordHistory: false })
+        )
+      : undefined;
+
   const resolvedModel = await resolveSessionModel(options.model, {
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options.thinkingBudget !== undefined ? { thinkingBudget: options.thinkingBudget } : {}),
@@ -38,9 +60,6 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
   const modelExec = resolvedModel.toExecutionConfig();
   const modelDescriptor = resolvedModel.toDescriptor();
 
-  const eventBus = options.eventBus ?? new InMemoryEventBus();
-  const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
-  const context = createCodeModeContext({ ...options, extraTools });
   const detachContext = context.attach(eventBus);
 
   // 2. 消费层与生产层：组装沙箱执行消费者（含 10 KiB 超长落盘）、主推理生产器与独立压缩生产器
@@ -60,6 +79,9 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     cwd,
     maxSteps,
     preserveReasoning: modelExec.preserveReasoning,
+    ...(hydrated
+      ? { initialStep: hydrated.nextStep, initialRunIndex: hydrated.nextRunIndex }
+      : {}),
     ...(modelExec.maxOutputTokens !== undefined ? { maxOutputTokens: modelExec.maxOutputTokens } : {}),
     ...(modelExec.providerOptions !== undefined ? { providerOptions: modelExec.providerOptions } : {}),
     verbose,
@@ -84,32 +106,23 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     reserveTokens: options.compaction?.reserveTokens ?? defaultReserve,
   };
 
-  // 3. 挂载扩展特性、发射 session.started 初始元信息并启动大循环会话；异常时回滚已建资源
+  // 3. 挂载扩展特性并构造纯执行容器；异常时逆序回滚已建资源
   let detachFeatures: (() => void) | undefined;
   try {
     detachFeatures = await attachFeatures(features, eventBus);
-    const baseSnippet = context.getSnippets().find((s) => s.id === 'instruction:base');
-    const baseInstructions = baseSnippet?.kind === 'instruction' ? baseSnippet.content : '';
-    await eventBus.emit({
-      type: 'session.started',
-      source: 'system',
-      timestamp: Date.now(),
-      payload: {
-        model: modelExec.modelName,
-        cwd,
-        instructions: baseInstructions,
-      },
-    });
-
     const cleanupFeatures = detachFeatures;
-    return new AgentSessionRuntime({
+    return new DefaultAgentRuntime({
       bus: eventBus,
       context,
       consumer,
       producer,
       model: modelDescriptor,
+      modelName: modelExec.modelName,
+      cwd,
+      baseInstructions: freshBaseInstructions,
       compactor,
       compaction,
+      ...(hydrated ? { initialStats: hydrated.initialStats } : {}),
       onClose: () => {
         cleanupFeatures();
         detachContext();
@@ -124,16 +137,14 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
 }
 
 /**
- * 便捷入口：执行单次 Code-Mode 会话（创建长驻会话 -> 发送单条初始输入 -> 完成后自动关闭释放）。
- * 主流程：createAgentSession -> session.send(options) -> finally session.close()。
+ * 便捷入口：单次执行 Code-Mode 推理任务（直接驱动 AgentRuntime，不启动多轮 Session 状态机）。
+ * 主流程：createAgentRuntime -> runtime.run({ input: options }) -> finally runtime.close()。
  */
 export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult> {
-  const session = await createAgentSession(options);
+  const runtime = await createAgentRuntime(options);
   try {
-    const result = await session.send(options);
-    await session.whenIdle();
-    return result;
+    return await runtime.run({ input: options });
   } finally {
-    await session.close();
+    await runtime.close();
   }
 }

@@ -1,11 +1,4 @@
-import type {
-  ListModelsFilter,
-  ListProvidersFilter,
-  ModelCallOptions,
-  ModelContract,
-  ModelProviderContract,
-  ModelRegistryContract,
-} from '../contract/index.ts';
+import type { ModelCallOptions, ModelContract } from '../core/contract/index.ts';
 import { BaseModel, BaseProvider, cleanCallOptions } from './base.ts';
 import { ModelsDevCatalog } from './cloud/catalog.ts';
 import { CloudProvider } from './cloud/cloud-provider.ts';
@@ -19,6 +12,12 @@ import type {
   ModelsUserConfig,
   UserLocalProviderConfig,
 } from './type/config.ts';
+import type {
+  ListModelsFilter,
+  ListProvidersFilter,
+  ModelProviderContract,
+  ModelRegistryContract,
+} from './type/provider.ts';
 
 /** 默认云端供应商 ID（Kimi Code 中国端点）。 */
 export const BUILTIN_DEFAULT_PROVIDER_ID = 'kimi-code-plan-cn';

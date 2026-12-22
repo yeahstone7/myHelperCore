@@ -21,6 +21,10 @@ export interface AgentProducerOptions {
   logPrefix?: string;
   /** 可选：预置的底层原语调用计数键表，默认包含 QuickJS 全部内置原语。 */
   initialInnerHelperCalls?: Record<string, number>;
+  /** 可选：恢复会话时续接的起始全局轮次编号（默认 0，防止覆写历史 turn:<step>）。 */
+  initialStep?: number;
+  /** 可选：恢复会话时续接的起始大循环运行编号（默认 0）。 */
+  initialRunIndex?: number;
 }
 
 /** AiSdkAgentProducer 单步模型流式推理的内部落定产物。 */

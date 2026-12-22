@@ -6,8 +6,6 @@ import { FrozenPrefixContext } from '../src/core/context/frozen-prefix-context.t
 import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type {
   AgentRunResult,
-  AgentSession,
-  AgentSessionOptions,
   EventEmitter,
   RunAgentOptions,
   StreamConsumer,
@@ -16,10 +14,16 @@ import type {
 } from '../src/core/contract/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
 import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
-import { AgentSessionRuntime } from '../src/core/session/agent-session.ts';
+import { DefaultAgentRuntime } from '../src/core/runtime.ts';
 import { attachFeatures, collectFeatureTools } from '../src/core/shared/feature-host.ts';
-import { resolveSessionModel } from '../src/core/shared/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/core/shared/tools.ts';
+import { resolveSessionModel } from '../src/models/index.ts';
+import {
+  AgentSessionRuntime,
+  registerSessionEventValidators,
+  type AgentSession,
+  type AgentSessionOptions,
+} from '../src/session/index.ts';
 
 /**
  * 创建传统 4 工具对照组的长驻会话（复用同一 AgentSessionRuntime 与 AiSdkAgentProducer）。
@@ -58,12 +62,28 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
     initialInnerHelperCalls: { read: 0, write: 0, edit: 0, bash: 0 },
   });
 
-  // 3. 挂载扩展特性、发射 session.started 并启动大循环会话；初始化异常时回滚资源
+  // 3. 挂载扩展特性、构造 AgentRuntime 并发射 session.started 启动会话；异常时回滚资源
   let detachFeatures: (() => void) | undefined;
   try {
     detachFeatures = await attachFeatures(features, eventBus);
+    registerSessionEventValidators(eventBus);
     const baseSnippet = context.getSnippets().find((s) => s.id === 'instruction:base');
     const baseInstructions = baseSnippet?.kind === 'instruction' ? baseSnippet.content : '';
+    const cleanupFeatures = detachFeatures;
+    const runtime = new DefaultAgentRuntime({
+      bus: eventBus,
+      context,
+      consumer,
+      producer,
+      model: resolvedModel.toDescriptor(),
+      modelName: modelExec.modelName,
+      cwd,
+      baseInstructions,
+      onClose: () => {
+        cleanupFeatures();
+        detachContext();
+      },
+    });
     await eventBus.emit({
       type: 'session.started',
       source: 'system',
@@ -75,18 +95,7 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
       },
     });
 
-    const cleanupFeatures = detachFeatures;
-    return new AgentSessionRuntime({
-      bus: eventBus,
-      context,
-      consumer,
-      producer,
-      model: resolvedModel.toDescriptor(),
-      onClose: () => {
-        cleanupFeatures();
-        detachContext();
-      },
-    });
+    return new AgentSessionRuntime({ runtime });
   } catch (error) {
     detachFeatures?.();
     await consumer.close?.();

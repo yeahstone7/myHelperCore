@@ -7,7 +7,7 @@ import type {
   ModelCallOptions,
   ModelProviderOptions,
   ReasoningEffort,
-} from '../../contract/index.ts';
+} from '../../core/contract/index.ts';
 import { clampThinkingBudget, stripAssistantReasoningFromBody } from '../base.ts';
 import type { CloudAdapterContext } from '../type/config.ts';
 

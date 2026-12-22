@@ -1,52 +1,37 @@
 import type { ModelMessage } from 'ai';
 import type {
   AgentContext,
-  AgentProducer,
   AgentPromptInput,
   AgentRunResult,
-  AgentSession,
-  AgentSessionState,
-  CompactionProducer,
+  AgentRuntime,
   CompactionResult,
   EventBus,
-  MessageDeliveryMode,
   ModelDescriptor,
-  ModelStepCompletedEvent,
-  SendMessageOptions,
-  StreamConsumer,
   Unsubscribe,
-  UserMessageEvent,
-} from '../contract/index.ts';
+} from '../core/contract/index.ts';
+import { registerSessionEventValidators } from './schema.ts';
 import type {
+  AgentSession,
   AgentSessionRuntimeOptions,
+  AgentSessionState,
   QueuedCompactTask,
   QueuedRunTask,
   QueuedSessionTask,
   RunWaiter,
+  SendMessageOptions,
 } from './type/session.ts';
 
-const DEFAULT_CONTEXT_WINDOW = 131_072;
-const DEFAULT_RESERVE_TOKENS = 16_384;
-
 /**
- * 事件驱动的长驻会话运行时（大循环实现，内置 5 态显式状态机）：
+ * 交互式多轮会话运行时（组合持有底层 `AgentRuntime`，内置 5 态显式状态机）：
  * - 显式维护 `idle | running | compacting | aborting | closed` 互斥状态；
- * - 按 `followUp`（忙完排队，不提前污染在途上下文）、`steer`（步间插话转向）、`interrupt`（急停重开）分流消息；
- * - 贯通全链路 `AbortController` 支持 `abort()` 毫秒级急停，并在 `model.step.completed` 同步屏障内执行高水位自动压缩。
+ * - 按 `followUp`（忙完排队）、`steer`（步间插话转向）、`interrupt`（急停重开）分流消息；
+ * - 推理、手动/自动压缩与资源释放统一委托给持有的 `AgentRuntime`，自身只负责调度状态机与 `session.*` 生命周期事件。
  */
 export class AgentSessionRuntime implements AgentSession {
-  readonly bus: EventBus;
-  readonly context: AgentContext;
-  readonly model?: ModelDescriptor;
-  private readonly consumer: StreamConsumer;
-  private readonly producer: AgentProducer;
-  private readonly compactor?: CompactionProducer;
-  /** 自动触发压缩的输入 Token 高水位阈值；未启用自动压缩时为 null。 */
-  private readonly autoCompactTriggerTokens: number | null;
-  private readonly onClose?: () => Promise<void> | void;
+  private readonly runtime: AgentRuntime;
   private readonly onRunError?: (error: unknown) => void;
   private readonly unsubscribeTrigger: Unsubscribe;
-  private readonly unsubscribeCompaction: Unsubscribe;
+  private readonly unsubscribeAutoCompaction?: Unsubscribe;
 
   /** 待串行执行的大循环任务队列（推理小循环与手动压缩严格互斥串行）。 */
   private readonly queue: QueuedSessionTask[] = [];
@@ -56,6 +41,7 @@ export class AgentSessionRuntime implements AgentSession {
   private pendingMidRunSteers: ModelMessage[][] = [];
 
   private _state: AgentSessionState = 'idle';
+  private stateBeforeAutoCompact: AgentSessionState = 'running';
   private draining = false;
   private drainPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
@@ -66,37 +52,72 @@ export class AgentSessionRuntime implements AgentSession {
   /** 内部受控发射 user.message 时的重入深度计数，避免外部事件监听器重复入队。 */
   private internalEmitDepth = 0;
 
-  private lastInputTokens = 0;
-  private lastAutoCompactedStep = -1;
-
   private runCount = 0;
   private totalSteps = 0;
   private totalTokens = 0;
   private lastFinishReason = 'other';
 
-  /** 绑定会话四层组件与可选压缩器，订阅外部 `user.message` 触发大循环并监听每步 Token 用量。 */
+  /** 绑定底层 AgentRuntime、注册会话扩展事件校验器，并接入外部 `user.message` 与自动压缩状态钩子。 */
   constructor(options: AgentSessionRuntimeOptions) {
-    this.bus = options.bus;
-    this.context = options.context;
-    this.model = options.model;
-    this.consumer = options.consumer;
-    this.producer = options.producer;
-    this.compactor = options.compactor;
-    this.onClose = options.onClose;
+    this.runtime = options.runtime;
     this.onRunError = options.onRunError;
 
-    // 计算自动压缩高水位阈值（contextWindow - reserveTokens），未配压缩器或显式关闭时禁用
-    const autoEnabled = Boolean(options.compactor) && options.compaction?.enabled !== false;
-    const contextWindow = options.compaction?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-    const reserveTokens = options.compaction?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
-    this.autoCompactTriggerTokens = autoEnabled ? Math.max(1, contextWindow - reserveTokens) : null;
+    registerSessionEventValidators(this.runtime.bus);
 
-    this.unsubscribeTrigger = this.bus.on('user.message', (event) => {
-      this.onExternalUserMessage(event);
+    if (this.runtime.initialStats) {
+      this.runCount = this.runtime.initialStats.runCount;
+      this.totalSteps = this.runtime.initialStats.totalSteps;
+      this.totalTokens = this.runtime.initialStats.totalTokens;
+      this.lastFinishReason = this.runtime.initialStats.lastFinishReason;
+    }
+
+    this.unsubscribeTrigger = this.runtime.bus.on('user.message', () => {
+      this.onExternalUserMessage();
     });
-    this.unsubscribeCompaction = this.bus.on('model.step.completed', (event) =>
-      this.onModelStepCompleted(event)
-    );
+
+    this.unsubscribeAutoCompaction = this.runtime.onAutoCompaction?.({
+      shouldRun: () =>
+        this._state !== 'closed' &&
+        this._state !== 'compacting' &&
+        this._state !== 'aborting' &&
+        !this.currentAbortController?.signal.aborted,
+      onStart: () => {
+        this.stateBeforeAutoCompact = this._state;
+        this._state = 'compacting';
+      },
+      onEnd: async (result) => {
+        if (result) {
+          this.recordCompactionTokens(result);
+        }
+        if (this._state !== 'closed') {
+          this._state = this.currentAbortController?.signal.aborted
+            ? 'aborting'
+            : this.stateBeforeAutoCompact;
+        }
+        if (this._state === 'running' && this.pendingMidRunSteers.length > 0) {
+          const queuedSteers = this.pendingMidRunSteers;
+          this.pendingMidRunSteers = [];
+          for (const steerMessages of queuedSteers) {
+            await this.emitInternalUserMessage(steerMessages);
+          }
+        }
+      },
+    });
+  }
+
+  /** 透传底层执行容器共享的事件总线。 */
+  get bus(): EventBus {
+    return this.runtime.bus;
+  }
+
+  /** 透传底层执行容器维护的上下文实例。 */
+  get context(): AgentContext {
+    return this.runtime.context;
+  }
+
+  /** 透传底层执行容器当前绑定的标准模型元数据快照。 */
+  get model(): ModelDescriptor | undefined {
+    return this.runtime.model;
   }
 
   /** 返回当前会话状态机所处状态（idle / running / compacting / aborting / closed）。 */
@@ -128,7 +149,7 @@ export class AgentSessionRuntime implements AgentSession {
     if (mode === 'steer') {
       if (this._state === 'running' && this.activeRunWaiters) {
         this.activeRunWaiters.push({ resolve: resolveRun, reject: rejectRun });
-        await this.emitInternalUserMessage(messages, 'steer');
+        await this.emitInternalUserMessage(messages);
         return runPromise;
       }
       if (this._state === 'compacting' && this.activeRunWaiters) {
@@ -176,7 +197,7 @@ export class AgentSessionRuntime implements AgentSession {
     if (this._state === 'closed') {
       return Promise.reject(new Error('AgentSession is already closed'));
     }
-    if (!this.compactor) {
+    if (!this.runtime.hasCompactor) {
       return Promise.reject(new Error('Compaction is not configured for this session'));
     }
 
@@ -202,7 +223,7 @@ export class AgentSessionRuntime implements AgentSession {
     }
   }
 
-  /** 幂等关闭整场会话：急停在途任务、等待退出、发射 session.ended 并释放全部资源。 */
+  /** 幂等关闭整场会话：急停在途任务、等待退出、发射 session.ended 并关闭底层 AgentRuntime。 */
   close(): Promise<void> {
     if (!this.closePromise) {
       this.closePromise = this.performClose();
@@ -210,35 +231,23 @@ export class AgentSessionRuntime implements AgentSession {
     return this.closePromise;
   }
 
-  /** 响应外部直接向 EventBus 发射的 `user.message`（跳过内部受控发射与在途 steer 避免重复入队）。 */
-  private onExternalUserMessage(event: UserMessageEvent): void {
+  /** 响应外部直接向 EventBus 发射的 `user.message`（跳过内部受控发射避免重复入队）。 */
+  private onExternalUserMessage(): void {
     if (this.internalEmitDepth > 0 || this._state === 'closed') return;
-    if (
-      event.payload.delivery === 'steer' &&
-      (this._state === 'running' || (this._state === 'compacting' && this.activeRunWaiters !== null))
-    ) {
-      return;
-    }
 
     this.queue.push({ kind: 'run' });
     this.scheduleDrain();
   }
 
   /** 受控向 EventBus 发射 `user.message`（不触发自身外部入队监听器）。 */
-  private async emitInternalUserMessage(
-    messages: ModelMessage[],
-    delivery?: MessageDeliveryMode
-  ): Promise<void> {
+  private async emitInternalUserMessage(messages: ModelMessage[]): Promise<void> {
     this.internalEmitDepth += 1;
     try {
-      await this.bus.emit({
+      await this.runtime.bus.emit({
         type: 'user.message',
         source: 'user',
         timestamp: Date.now(),
-        payload: {
-          messages,
-          ...(delivery ? { delivery } : {}),
-        },
+        payload: { messages },
       });
     } finally {
       this.internalEmitDepth -= 1;
@@ -271,7 +280,7 @@ export class AgentSessionRuntime implements AgentSession {
     }
   }
 
-  /** 驱动单次生产小循环、绑定 AbortController、冲刷输出、累计指标并兑现全部等待句柄。 */
+  /** 委托底层 AgentRuntime 驱动单次推理小循环，绑定急停信号、累计统计并兑现等待句柄。 */
   private async executeQueuedRun(run: QueuedRunTask): Promise<void> {
     const waiters: RunWaiter[] = [run];
     const controller = new AbortController();
@@ -282,13 +291,10 @@ export class AgentSessionRuntime implements AgentSession {
 
     try {
       if (run.inputMessages) {
-        await this.emitInternalUserMessage(run.inputMessages, 'followUp');
+        await this.emitInternalUserMessage(run.inputMessages);
       }
 
-      const result = await this.producer.produce(this.context, this.consumer, this.bus, {
-        signal: controller.signal,
-      });
-      await this.consumer.flush?.();
+      const result = await this.runtime.run({ signal: controller.signal });
 
       this.runCount += 1;
       this.totalSteps += result.stepCount;
@@ -298,7 +304,6 @@ export class AgentSessionRuntime implements AgentSession {
         waiter.resolve?.(result);
       }
     } catch (error) {
-      await this.consumer.flush?.();
       let handled = false;
       for (const waiter of waiters) {
         if (waiter.reject) {
@@ -317,9 +322,9 @@ export class AgentSessionRuntime implements AgentSession {
     }
   }
 
-  /** 执行队列中的单次手动上下文压缩任务（支持 abort() 急停）并兑现 Promise。 */
+  /** 委托底层 AgentRuntime 执行队列中的单次手动上下文压缩任务（支持 abort 急停）。 */
   private async executeQueuedCompact(task: QueuedCompactTask): Promise<void> {
-    if (!this.compactor) {
+    if (!this.runtime.hasCompactor) {
       task.reject(new Error('Compaction is not configured for this session'));
       return;
     }
@@ -329,10 +334,8 @@ export class AgentSessionRuntime implements AgentSession {
     this._state = 'compacting';
 
     try {
-      const result = await this.compactor.compact(this.context, this.bus, {
-        reason: 'manual',
+      const result = await this.runtime.compact({
         focus: task.focus,
-        beforeInputTokens: this.lastInputTokens,
         signal: controller.signal,
       });
       this.recordCompactionTokens(result);
@@ -344,65 +347,19 @@ export class AgentSessionRuntime implements AgentSession {
     }
   }
 
-  /** 监听单步推理完成事件：刷新最新输入 Token 数并在超过高水位阈值时趁热触发同步屏障压缩。 */
-  private async onModelStepCompleted(event: ModelStepCompletedEvent): Promise<void> {
-    const inputTokens = event.payload.usage.inputTokens ?? 0;
-    this.lastInputTokens = inputTokens;
-
-    if (
-      !this.compactor ||
-      this.autoCompactTriggerTokens === null ||
-      this._state === 'closed' ||
-      this._state === 'compacting' ||
-      this._state === 'aborting' ||
-      this.currentAbortController?.signal.aborted ||
-      this.lastAutoCompactedStep === event.step ||
-      inputTokens < this.autoCompactTriggerTokens
-    ) {
-      return;
-    }
-
-    // 在 model.step.completed 同步屏障内切入 compacting 执行 Fork 压缩，完成后恢复运行态并冲刷期间暂存的 steer
-    const previousState = this._state;
-    this._state = 'compacting';
-    this.lastAutoCompactedStep = event.step;
-    try {
-      const result = await this.compactor.compact(this.context, this.bus, {
-        reason: 'threshold',
-        beforeInputTokens: inputTokens,
-        step: event.step,
-        signal: this.currentAbortController?.signal,
-      });
-      this.recordCompactionTokens(result);
-    } finally {
-      if (this.state !== 'closed') {
-        this._state = this.currentAbortController?.signal.aborted ? 'aborting' : previousState;
-      }
-
-      if (this.state === 'running' && this.pendingMidRunSteers.length > 0) {
-        const queuedSteers = this.pendingMidRunSteers;
-        this.pendingMidRunSteers = [];
-        for (const steerMessages of queuedSteers) {
-          await this.emitInternalUserMessage(steerMessages, 'steer');
-        }
-      }
-    }
-  }
-
-  /** 将压缩调用消耗的 Token 计入会话总用量，并复位最近输入水位避免重复触发。 */
+  /** 将压缩调用消耗的 Token 计入整场会话累计用量。 */
   private recordCompactionTokens(result: CompactionResult): void {
     if (!result.compacted) return;
     const inTok = result.usage?.inputTokens ?? 0;
     const outTok = result.usage?.outputTokens ?? 0;
     this.totalTokens += inTok + outTok;
-    this.lastInputTokens = 0;
   }
 
-  /** 执行会话关闭的完整收尾步骤：先急停在途任务、清空队列、等退出后发 session.ended 并释放全部资源。 */
+  /** 执行会话关闭的完整收尾步骤：先急停在途任务、清空队列、等退出后发 session.ended 并关闭底层运行时。 */
   private async performClose(): Promise<void> {
     this._state = 'closed';
     this.unsubscribeTrigger();
-    this.unsubscribeCompaction();
+    this.unsubscribeAutoCompaction?.();
 
     const closeErr = new Error('AgentSession closed before run started');
     while (this.queue.length > 0) {
@@ -416,7 +373,7 @@ export class AgentSessionRuntime implements AgentSession {
     }
 
     try {
-      await this.bus.emit({
+      await this.runtime.bus.emit({
         type: 'session.ended',
         source: 'system',
         timestamp: Date.now(),
@@ -428,9 +385,7 @@ export class AgentSessionRuntime implements AgentSession {
         },
       });
     } finally {
-      await this.consumer.flush?.();
-      await this.consumer.close?.();
-      await this.onClose?.();
+      await this.runtime.close();
     }
   }
 }

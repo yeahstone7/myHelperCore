@@ -53,6 +53,8 @@ export class AiSdkAgentProducer implements AgentProducer {
       list_tools: 0,
       call_tool: 0,
     };
+    this.nextStep = options.initialStep ?? 0;
+    this.nextRunIndex = options.initialRunIndex ?? 0;
   }
 
   /**

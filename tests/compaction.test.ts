@@ -3,13 +3,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createAgentSession } from '../src/core/agent.ts';
 import { SnippetContext } from '../src/core/context/snippet-context.ts';
 import type { AgentEvent } from '../src/core/contract/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
-import { localModel } from '../src/core/shared/model.ts';
-import { createJsonlLoggerFeature } from '../src/features/logger/index.ts';
+import { localModel } from '../src/models/index.ts';
+import { createJsonlLoggerFeature, toCoreHydrationEvents } from '../src/features/logger/index.ts';
 import { createSkillFeature } from '../src/features/skill/index.ts';
+import { createAgentSession } from '../src/session/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type DoGenerateResult = Awaited<ReturnType<typeof localModel.doGenerate>>;
@@ -160,7 +160,7 @@ test('auto threshold compaction runs Cache-Safe Fork inside step barrier, preser
   const replayBus = new InMemoryEventBus();
   const replayed = new SnippetContext({ instructions: 'placeholder', tools: {} });
   const detachReplay = replayed.attach(replayBus);
-  for (const evt of loggedEvents) {
+  for (const evt of toCoreHydrationEvents(loggedEvents)) {
     await replayBus.emit(evt);
   }
   detachReplay();
@@ -169,6 +169,9 @@ test('auto threshold compaction runs Cache-Safe Fork inside step barrier, preser
     replayed.getSnippets().map((s) => s.id),
     session.context.getSnippets().map((s) => s.id)
   );
+  const replayedBase = replayed.getSnippets().find((s) => s.id === 'instruction:base');
+  assert.ok(replayedBase?.kind === 'instruction');
+  assert.match(replayedBase.content, /run_js/);
 });
 
 test('manual session.compact(focus) skips empty sessions, injects focus into Fork prompt, and rebaselines next turn', async (t) => {

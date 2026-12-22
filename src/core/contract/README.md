@@ -11,41 +11,42 @@
 ```mermaid
 flowchart TD
     C["src/core/contract/ 全局纯契约层 (零运行时代码)"]
-    EVT["src/core/event/ 事件源层 (InMemoryEventBus + Zod Schema)"]
-    CTX["src/core/context/ 原材料层 (主动订阅事件 -> 聚合 Snippet[] -> 渲染 StepMaterial)"]
-    PRD["src/core/producer/ 生产层 (单次小循环 ReAct + 发射 run.completed)"]
-    SES["src/core/session/ 会话层 (外部事件驱动的大循环 + 串行队列 + session.ended)"]
+    EVT["src/core/event/ 事件源层 (7个核心事件 + 开放扩展注册)"]
+    CTX["src/core/context/ 原材料层 (仅订阅核心事件 -> 聚合 Snippet[] -> 渲染 StepMaterial)"]
+    PRD["src/core/producer/ 生产层 (单次小循环 ReAct + 压缩生产器)"]
     CON["src/core/consumer/ 消费层 (展示 / 执行工具与沙箱 / 发射 tool.completed)"]
-    MOD["src/core/model/ 模型与供应商层 (BaseProvider/BaseModel + 云端实时目录 + 本地动态发现)"]
-    SHR["src/core/shared/ Core 基础共享设施 (feature-host / tools / model / metrics)"]
-    FEA["src/features/* 独立特性扩展 (如 skill/，仅面向 AgentFeature 编程)"]
-    ASM["装配入口 (src/core/agent.ts / base/agent.ts / src/index.ts)"]
+    SHR["src/core/shared/ Core 基础共享设施 (feature-host / tools / paths / metrics)"]
+    RT["src/core/runtime.ts + agent.ts (AgentRuntime 执行容器与单次直跑)"]
+    SES["src/session/ 多轮会话编排层 (组合持有 AgentRuntime + 5态状态机 + session.*)"]
+    WF["src/workflow/ 极简 DAG 编排层 (拓扑并发 + createAgentNode 直连 AgentRuntime + workflow.*)"]
+    MOD["src/models/ 独立模型与供应商层 (BaseProvider/BaseModel + 云端实时目录 + 本地动态发现)"]
+    FEA["src/features/* 独立特性扩展 (logger 恢复 / skill / checklist，仅面向 AgentFeature 编程)"]
 
     EVT -->|import type| C
     CTX -->|import type| C
     PRD -->|import type| C
-    SES -->|import type| C
     CON -->|import type| C
-    MOD -->|import type| C
     SHR -->|import type| C
+    MOD -->|import type| C
     FEA -->|import type| C
 
-    ASM --> EVT
-    ASM --> CTX
-    ASM --> PRD
-    ASM --> SES
-    ASM --> CON
-    ASM --> MOD
-    ASM --> SHR
-    ASM -. 可选挂载 features .-> FEA
+    RT --> EVT
+    RT --> CTX
+    RT --> PRD
+    RT --> CON
+    RT --> SHR
+    RT --> MOD
+    RT -. 可选挂载 features .-> FEA
+    SES --> RT
+    WF --> RT
 ```
 
 ### 依赖铁律（Dependency Inversion）
-1. **`src/core/contract/` 零向外依赖**：只引用自身文件与底层协议类型（如 `ai` 类型），**严禁** `import` 任何具体实现层，也**严禁**硬编码具体业务特性名（如 Skill）。
-2. **各实现层与特性模块之间严格零横向依赖**：`src/core/event/`、`src/core/context/`、`src/core/producer/`、`src/core/session/`、`src/core/consumer/`、`src/features/*` 彼此互不引用，全部只面向 `src/core/contract/` 编程（消费层沙箱可单向引用 `src/core/shared/tools.ts`）。
-3. **跨层契约 vs 局部类型**：跨层通用契约放 `src/core/contract/`；仅属于某实现的构造配置、数据模型或内部协议放对应模块的 `type/` 子目录。
-4. **Core 零特性硬编码**：`src/core/` 只提供三个通用插座——通用语义块 `BlockSnippet`、通用片段事件 `snippet.upserted` / `snippet.removed`、`AgentFeature` 扩展契约与通用宿主挂载器 `src/core/shared/feature-host.ts`。删掉 `src/features/` 下任意特性目录，Core 仍可零改动通过编译与全部核心测试。
-5. **外层装配入口负责连线**：如 `src/core/agent.ts`、`base/agent.ts` 创建 `EventBus`，通过 `feature-host.ts` 收集特性提供的领域工具并挂载 `features`，调用 `context.attach(eventBus)`，装配消费者与生产者，并在 `finally` 中统一 `flush`、`close` 与逆序解绑。
+1. **`src/core/contract/` 零向外依赖**：只引用自身文件与底层协议类型（如 `ai` 类型），**严禁** `import` 任何具体实现层，也**严禁**硬编码具体业务特性名或上层编排名（如 Skill / Session / Workflow）。
+2. **各实现层、编排层与特性模块之间严格零横向依赖**：`src/core/{event,context,producer,consumer}/`、`src/session/`、`src/workflow/`、`src/features/*` 彼此互不引用，全部只面向 `src/core/contract/` 与底层 `AgentRuntime` 编程（消费层沙箱可单向引用 `src/core/shared/tools.ts`）。
+3. **跨层契约 vs 局部类型**：跨层通用契约放 `src/core/contract/`；仅属于某实现的构造配置、扩展事件或内部协议放对应模块的 `type/` 子目录（外层编排器通过 `ExtensionEventMap` 模块增强与 `bus.registerEventValidator()` 接入自定义事件）。
+4. **Core 零特性与编排硬编码**：`src/core/` 只提供 7 个纯内核原子事件、通用语义块 `BlockSnippet`、无标签 `instruction` 裸指令更新、`AgentFeature` 扩展契约与底层 `AgentRuntime` 执行容器。删掉 `src/session/`、`src/workflow/` 或 `src/features/` 下任意目录，Core 仍可零改动通过编译与全部核心测试。
+5. **组合持有而非重复装配**：`createAgentRuntime()` 统一完成四层组装、自动压缩与全部 `features` 挂载/释放；`src/session/` 与 `src/workflow/` 通过组合持有 `AgentRuntime` 直接复用全部内核与特性能力，零重复装配。
 
 ---
 
@@ -80,7 +81,7 @@ sequenceDiagram
         Note over CTX: 原子封箱 TurnSnippet 并在其后追加步内动态 BlockSnippet
         PRD->>PRD: 若本轮无 toolCalls 则跳出循环
     end
-    PRD->>BUS: await emit(session.ended)
+    PRD->>BUS: await emit(run.completed)
     PRD-->>ASM: AgentRunResult
     ASM->>CON: flush() & close()
     ASM->>FEA: detach()
@@ -94,14 +95,13 @@ sequenceDiagram
 | 文件 | 核心类型 / 接口 | 职责定位 |
 | :--- | :--- | :--- |
 | [index.ts](./index.ts) | 统一类型出口 | 聚合转发全部契约，供外部一次性 `import type` |
-| [event.ts](./event.ts) | `AgentEvent`、`EventSource`、`EventEmitter`、`EventBus` | 事件源契约：只读订阅与强类型 Schema 发射 |
+| [event.ts](./event.ts) | `CoreAgentEvent`、`ExtensionEventMap`、`EventBus` | 事件源契约：7 个纯内核原子事件 + 开放式扩展校验注册表 |
 | [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet、槽位投影渲染与无副作用热前缀快照（`snapshotMaterial`） |
-| [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)` 与 `getTools(emitter)` 无侵入扩展 |
-| [model.ts](./model.ts) | `ModelContract`、`ModelProviderContract`、`ModelRegistryContract`、`ModelDescriptor` | 模型与供应商抽象契约：统一云端实时目录模型与本地动态发现模型的能力、窗口上限与执行参数 |
+| [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)`、`getInitialEvents()` 与 `getTools(emitter)` 无侵入扩展 |
+| [model.ts](./model.ts) | `ModelContract`、`ModelExecutionConfig`、`ModelDescriptor` | 极简模型执行契约（外围供应商注册与目录发现收口于 `src/models/`） |
 | [producer.ts](./producer.ts) | `AgentProducer`、`CompactionProducer`、`CompactionConfig` | 生产层契约：驱动单次小循环（ReAct Loop）与独立上下文压缩生产器 |
-| [session.ts](./session.ts) | `AgentSession`、`AgentSessionState`、`SendMessageOptions` | 会话层契约：5 态显式状态机、`followUp/steer/interrupt` 投递分流、全链路急停 `abort()` 与统一关闭 |
 | [consumer.ts](./consumer.ts) | `StreamConsumer`、`StreamChunk`、`ToolExecutionRecord` | 消费层契约：流展示、工具执行与领域事件发射 |
-| [agent.ts](./agent.ts) | `RunAgentOptions`、`StepMetric`、`ToolCallMetric`、`AgentRunResult` | 跨场景统一输入配置（含 `features`）与指标产物 |
+| [agent.ts](./agent.ts) | `AgentRuntime`、`AgentRuntimeOptions`、`RunAgentOptions`、`AgentRunResult` | 底层可复用执行容器契约、统一输入配置（含 `features`）与指标产物 |
 | [tools.ts](./tools.ts) | `DomainToolSpec`、`ReadInput` / `WriteInput` / `EditInput` / `BashInput` | 外部领域工具与宿主原语的数据契约 |
 
 ### 3.1 事件源与 `Snippet` 不变式

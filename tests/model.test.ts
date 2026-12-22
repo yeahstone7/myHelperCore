@@ -4,19 +4,24 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { LanguageModel } from 'ai';
-import { createAgentSession } from '../src/core/agent.ts';
+import { createAgentSession } from '../src/session/index.ts';
 import type {
   ModelCallOptions,
   ModelProviderOptions,
 } from '../src/core/contract/index.ts';
+import { stripReasoningPartsFromMessages } from '../src/core/producer/agent-loop.ts';
 import {
   BaseModel,
   BaseProvider,
   buildCloudProviderOptions,
   CloudModel,
   CloudProvider,
+  DEFAULT_MODEL_REF,
+  DEFAULT_REASONING_EFFORT,
+  defaultModel,
   loadModelsUserConfigSync,
   LocalModel,
+  localModel,
   LocalProvider,
   ModelRegistry,
   ModelsDevCatalog,
@@ -26,14 +31,7 @@ import {
   OpenAICompatibleLocalProvider,
   parseModelRef,
   stripAssistantReasoningFromBody,
-} from '../src/core/model/index.ts';
-import { stripReasoningPartsFromMessages } from '../src/core/producer/agent-loop.ts';
-import {
-  DEFAULT_MODEL_REF,
-  DEFAULT_REASONING_EFFORT,
-  defaultModel,
-  localModel,
-} from '../src/core/shared/model.ts';
+} from '../src/models/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
 type StreamPart = DoStreamResult['stream'] extends ReadableStream<infer P> ? P : never;

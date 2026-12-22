@@ -11,7 +11,7 @@ import type { StreamChunk } from '../src/core/contract/consumer.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
 import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
 import { requestedCalls } from '../src/core/shared/metrics.ts';
-import { clampThinkingBudget, localModel } from '../src/core/shared/model.ts';
+import { clampThinkingBudget, localModel } from '../src/models/index.ts';
 import { createSkillFeature } from '../src/features/skill/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;
@@ -563,7 +563,6 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
     [
       'snippet.upserted',
       'snippet.upserted',
-      'session.started',
       'user.message',
       'snippet.upserted',
       'tool.completed',
@@ -573,7 +572,6 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
       'model.step.completed',
       'model.step.completed',
       'run.completed',
-      'session.ended',
     ]
   );
 });

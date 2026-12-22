@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createAgentSession } from '../src/core/agent.ts';
+import { createAgentSession } from '../src/session/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { localModel } from '../src/models/index.ts';
 import {
   CHECKLIST_CURRENT_SNIPPET_ID,
   CHECKLIST_GUIDE_SNIPPET_ID,

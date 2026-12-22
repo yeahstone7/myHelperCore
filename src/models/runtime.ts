@@ -5,21 +5,21 @@ import type {
   ModelCallOptions,
   ModelContract,
   ReasoningEffort,
-} from '../contract/index.ts';
+} from '../core/contract/index.ts';
 import {
-  clampThinkingBudget,
-  cleanCallOptions,
-  loadModelsUserConfigSync,
-  ModelRegistry,
-  ModelsDevCatalog,
-  OllamaProvider,
-  OmlxProvider,
-  OpenAICompatibleLocalProvider,
-} from '../model/index.ts';
-import { getDefaultModelsCachePath, getDefaultModelsConfigPath } from './paths.ts';
+  getDefaultModelsCachePath,
+  getDefaultModelsConfigPath,
+} from '../core/shared/paths.ts';
+import { clampThinkingBudget, cleanCallOptions } from './base.ts';
+import { ModelsDevCatalog } from './cloud/catalog.ts';
+import { loadModelsUserConfigSync } from './config.ts';
+import { OllamaProvider } from './local/ollama.ts';
+import { OmlxProvider } from './local/omlx.ts';
+import { OpenAICompatibleLocalProvider } from './local/openai-compat.ts';
+import { ModelRegistry, parseModelRef } from './registry.ts';
 
 // 优先读取环境变量与当前工作区 .env，未设置时兜底读取 myHelperCore 仓库根目录的 .env（方便跨项目拉起）
-const REPO_ENV_PATH = fileURLToPath(new URL('../../../.env', import.meta.url));
+const REPO_ENV_PATH = fileURLToPath(new URL('../../.env', import.meta.url));
 dotenv.config({ quiet: true });
 dotenv.config({ path: REPO_ENV_PATH, quiet: true });
 
@@ -197,7 +197,13 @@ export async function resolveSessionModel(
     return hasOverrides ? modelInput.withOptions(cleanOverrides) : modelInput;
   }
 
-  // 若引用与默认模型完全一致且未要求覆盖，直接复用 defaultModel 保持缓存一致
+  // 若引用指向与 defaultModel 相同的规范模型 ID，直接复用 defaultModel 保持缓存与测试拦截一致
+  const parsed = parseModelRef(modelInput, DEFAULT_PROVIDER_ID);
+  const canonicalFullId = `${defaultModelRegistry.resolveProviderId(parsed.providerId)}/${parsed.modelId}`;
+  if (canonicalFullId === defaultModel.fullId) {
+    return hasOverrides ? defaultModel.withOptions(cleanOverrides) : defaultModel;
+  }
+
   const mergedOverrides = cleanCallOptions({
     ...defaultSelection.callOptions,
     ...cleanOverrides,
@@ -228,6 +234,17 @@ function parseOptionalBoolean(raw: string | undefined): boolean | undefined {
     return false;
   }
   return undefined;
+}
+
+/** 校验历史记录的模型引用是否对应已注册供应商，旧格式或未知供应商返回 undefined 以便安全回退默认模型。 */
+export function resolveRegisteredModelRef(rawModelRef: string | undefined): string | undefined {
+  const trimmed = rawModelRef?.trim();
+  if (!trimmed || !trimmed.includes('/')) return undefined;
+  const providerId = trimmed.slice(0, trimmed.indexOf('/')).trim();
+  if (!providerId || !defaultModelRegistry.getProvider(providerId)) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 export { clampThinkingBudget };

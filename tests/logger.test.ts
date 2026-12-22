@@ -4,10 +4,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createAgentSession } from '../src/core/agent.ts';
+import { createAgentSession } from '../src/session/index.ts';
 import type { AgentEvent } from '../src/core/contract/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { localModel } from '../src/models/index.ts';
 import { createJsonlLoggerFeature } from '../src/features/logger/index.ts';
 import { createSkillFeature } from '../src/features/skill/index.ts';
 

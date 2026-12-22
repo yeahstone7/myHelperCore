@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAgentSession } from '../src/core/agent.ts';
+import { createAgentSession } from '../src/session/index.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
-import { localModel } from '../src/core/shared/model.ts';
+import { localModel } from '../src/models/index.ts';
 import { createChecklistFeature, type ChecklistChangeEvent } from '../src/features/checklist/index.ts';
 
 type DoStreamResult = Awaited<ReturnType<typeof localModel.doStream>>;

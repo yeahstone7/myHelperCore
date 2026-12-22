@@ -6,8 +6,8 @@ import type {
   ContextCompactedEvent,
   ContextSnippet,
   EventSource,
+  InstructionSnippet,
   ModelStepCompletedEvent,
-  SessionStartedEvent,
   SnippetRemovedEvent,
   SnippetUpsertedEvent,
   StepMaterial,
@@ -20,8 +20,8 @@ import type { SnippetContextOptions } from './type/context.ts';
 
 /**
  * 事件驱动的上下文聚合器（原材料层实现）：
- * 主动订阅 EventSource，将用户消息、模型轮次、工具结果与通用语义块事件聚合为 ContextSnippet[]，
- * 并在每轮 prepare() 时按 instruction / timeline 槽位投影渲染为发给模型的 StepMaterial。
+ * 仅订阅 7 个纯内核领域事件（零 session 概念依赖），将用户消息、模型轮次、工具结果、裸系统指令与通用语义块
+ * 聚合为 ContextSnippet[]，并在每轮 prepare() 时按 instruction / timeline 槽位投影渲染为发给模型的 StepMaterial。
  */
 export class SnippetContext implements AgentContext {
   private readonly tools: ToolSet;
@@ -49,12 +49,11 @@ export class SnippetContext implements AgentContext {
     });
   }
 
-  /** 主动订阅事件源并绑定全部领域事件聚合器；重复挂载时自动解绑旧订阅。 */
+  /** 主动订阅事件源并绑定全部核心领域事件聚合器；重复挂载时自动解绑旧订阅。 */
   attach(source: EventSource): Unsubscribe {
     this.detachCurrent?.();
 
     const unsubscribers: Unsubscribe[] = [
-      source.on('session.started', (e) => this.onSessionStarted(e)),
       source.on('user.message', (e) => this.onUserMessage(e)),
       source.on('tool.completed', (e) => this.onToolCompleted(e)),
       source.on('model.step.completed', (e) => this.onModelStepCompleted(e)),
@@ -104,18 +103,6 @@ export class SnippetContext implements AgentContext {
   /** 返回当前 timeline 槽位投影后的 ModelMessage 数组快照，便于测试与续聊读取。 */
   getMessages(): ModelMessage[] {
     return renderSnippets(this.snippets.values()).messages;
-  }
-
-  /** 处理 session.started 事件：原地更新 instruction:base，保证事件回放可幂等恢复原始系统指令。 */
-  private onSessionStarted(event: SessionStartedEvent): void {
-    this.snippets.set('instruction:base', {
-      id: 'instruction:base',
-      kind: 'instruction',
-      slot: 'instruction',
-      content: event.payload.instructions,
-      createdAt: event.timestamp,
-      source: event.source,
-    });
   }
 
   /** 处理 user.message 事件：拷贝消息数组封装为 MessageSnippet，若正处步内则暂存待本步封箱后追加。 */
@@ -168,14 +155,31 @@ export class SnippetContext implements AgentContext {
     this.inFlightStep = null;
   }
 
-  /** 处理 snippet.upserted 事件：构造通用 BlockSnippet，步内动态 timeline 块先暂存待本步封箱后追加。 */
+  /**
+   * 处理 snippet.upserted 事件：
+   * - 当 `slot === 'instruction'` 且省略 `tag` 时，直接原地更新裸文本 `InstructionSnippet`（如回放恢复 `instruction:base`）；
+   * - 其余情况构造带 XML 标签边界的通用 `BlockSnippet`，步内动态 timeline 块先暂存待本步封箱后追加。
+   */
   private onSnippetUpserted(event: SnippetUpsertedEvent): void {
     const slot = event.payload.slot ?? 'timeline';
+    if (slot === 'instruction' && event.payload.tag === undefined) {
+      const instruction: InstructionSnippet = {
+        id: event.payload.id,
+        kind: 'instruction',
+        slot: 'instruction',
+        content: event.payload.content,
+        createdAt: event.timestamp,
+        source: event.source,
+      };
+      this.snippets.set(instruction.id, instruction);
+      return;
+    }
+
     const snippet: BlockSnippet = {
       id: event.payload.id,
       kind: 'block',
       slot,
-      tag: event.payload.tag,
+      tag: event.payload.tag ?? 'block',
       ...(event.payload.attrs ? { attrs: { ...event.payload.attrs } } : {}),
       content: event.payload.content,
       createdAt: event.timestamp,
@@ -240,7 +244,7 @@ export class SnippetContext implements AgentContext {
 
   /**
    * 处理 run.completed 事件：
-   * 若本轮大循环因急停或异常在步内提前退出（尚未发射 model.step.completed），
+   * 若本轮执行因急停或异常在步内提前退出（尚未发射 model.step.completed），
    * 原子回滚该半截步的未封箱工具缓存、复位 inFlightStep 并保住期间合法注入的外部片段。
    */
   private onRunCompleted(): void {
