@@ -5,8 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAgentSession } from './core/agent.ts';
 import { ConsoleStreamConsumer } from './core/consumer/console.ts';
-import type { AgentFeature, AgentRunResult, AgentSessionOptions } from './core/contract/index.ts';
+import type {
+  AgentFeature,
+  AgentRunResult,
+  AgentSessionOptions,
+  ModelContract,
+  ReasoningEffort,
+} from './core/contract/index.ts';
 import { requestedCalls } from './core/shared/metrics.ts';
+import {
+  defaultModel,
+  defaultModelRegistry,
+  parseReasoningEffort,
+} from './core/shared/model.ts';
 import { createChecklistFeature, type ChecklistChangeEvent } from './features/checklist/index.ts';
 import { createJsonlLoggerFeature } from './features/logger/index.ts';
 import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.ts';
@@ -14,15 +25,21 @@ import { createSkillFeature, loadSkillsFromDirs } from './features/skill/index.t
 const REPO_SKILLS_DIR = fileURLToPath(new URL('../skills', import.meta.url));
 
 /**
- * CLI 主入口：解析命令行参数、校验工作区并按需加载 skills/；
- * 传入任务文本或 `--prompt-file` 时执行单次大循环后退出，否则启动长驻 AgentSession 交互式大循环。
- * 主流程：parseArgs -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop -> session.close()。
+ * CLI 主入口：解析命令行参数、校验工作区并按需加载 skills/ 与标准模型；
+ * 支持 `--list-models` 查看可用云端/本地模型，传入任务文本或 `--prompt-file` 时单次运行，否则启动交互式大循环。
+ * 主流程：parseArgs -> listModels? -> loadSkills -> createAgentSession -> runOneShot | runInteractiveLoop -> session.close()。
  */
 async function main() {
-  // 解析命令行选项（--cwd / --skills / --no-skills / --max-steps / --prompt-file / --log-dir / --result-json / --verbose / -h）
+  // 解析命令行选项（含 --model / --reasoning-effort / --list-models / --refresh-models 等）
   const { values, positionals } = parseArgs({
     options: {
       cwd: { type: 'string', default: '.' },
+      model: { type: 'string', short: 'm' },
+      'reasoning-effort': { type: 'string' },
+      'preserve-reasoning': { type: 'boolean', default: false },
+      'no-preserve-reasoning': { type: 'boolean', default: false },
+      'list-models': { type: 'boolean', default: false },
+      'refresh-models': { type: 'boolean', default: false },
       skills: { type: 'string' },
       'no-skills': { type: 'boolean', default: false },
       'max-steps': { type: 'string' },
@@ -37,12 +54,26 @@ async function main() {
 
   if (values.help) {
     console.log(
-      'npm run agent -- [--cwd=DIR] [--skills=DIR | --no-skills] [--max-steps=N] [--prompt-file=FILE] [--log-dir=DIR] [--result-json=FILE] [--verbose] ["your task"]'
+      'npm run agent -- [--cwd=DIR] [--model=<provider>/<model>] [--reasoning-effort=none|low|medium|high|max|xhigh] [--list-models] [--refresh-models] [--skills=DIR | --no-skills] [--max-steps=N] [--prompt-file=FILE] [--log-dir=DIR] [--result-json=FILE] [--verbose] ["your task"]'
+    );
+    console.log(
+      `Default model: ${defaultModel.fullId} (reasoningEffort=${defaultModel.defaultCallOptions.reasoningEffort ?? 'default'})`
     );
     console.log('Omit the task to start an interactive multi-turn session (type /exit or Ctrl+D to quit).');
     console.log('Runs local file tools and shell commands with your permissions. Use a trusted workspace.');
     return;
   }
+
+  if (values['refresh-models']) {
+    await defaultModelRegistry.refreshCloudCatalog();
+  }
+
+  if (values['list-models']) {
+    await printAvailableModels(values['refresh-models']);
+    return;
+  }
+
+  const reasoningEffort = parseReasoningEffortFlag(values['reasoning-effort']);
 
   // 归一化工作区路径、校验目录存在并加载可选 skills/ 目录
   const cwd = resolve(values.cwd);
@@ -65,9 +96,18 @@ async function main() {
   const features: AgentFeature[] = [logger, checklist];
   if (skills.length > 0) features.push(createSkillFeature(skills));
 
+  const preserveReasoning = values['no-preserve-reasoning']
+    ? false
+    : values['preserve-reasoning']
+      ? true
+      : undefined;
+
   const consumer = new ConsoleStreamConsumer();
   const sessionOptions: AgentSessionOptions = {
     cwd,
+    ...(values.model ? { model: values.model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(preserveReasoning !== undefined ? { preserveReasoning } : {}),
     maxSteps,
     verbose: values.verbose,
     streamConsumer: consumer,
@@ -144,8 +184,12 @@ async function runInteractiveLoop(
   });
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   const skillsLabel = skillNames.length > 0 ? skillNames.join(', ') : 'none';
+  const modelLabel = formatActiveModelLabel(
+    session.model?.fullId ?? defaultModel.fullId,
+    session.model?.defaultCallOptions.reasoningEffort
+  );
   console.error(
-    `[myHelper] interactive session ready (cwd=${options.cwd}, skills=[${skillsLabel}], log=${logFilePath}). Type /compact [focus], /exit or Ctrl+D.`
+    `[myHelper] interactive session ready (model=${modelLabel}, cwd=${options.cwd}, skills=[${skillsLabel}], log=${logFilePath}). Type /compact [focus], /exit or Ctrl+D.`
   );
 
   try {
@@ -187,6 +231,52 @@ async function runInteractiveLoop(
     rl.close();
     await session.close();
   }
+}
+
+/** 列出当前所有已配置的云端商业模型与本地部署模型（含窗口大小与思考档位）。 */
+async function printAvailableModels(refresh: boolean): Promise<void> {
+  const models = await defaultModelRegistry.listModels({ configuredOnly: true, refresh });
+  const grouped = new Map<string, ModelContract[]>();
+  for (const model of models) {
+    const bucket = grouped.get(model.providerId) ?? [];
+    bucket.push(model);
+    grouped.set(model.providerId, bucket);
+  }
+
+  console.log(
+    `Default: ${formatActiveModelLabel(defaultModel.fullId, defaultModel.defaultCallOptions.reasoningEffort)}\n`
+  );
+  for (const provider of defaultModelRegistry.listProviders({ configuredOnly: true })) {
+    const list = grouped.get(provider.id) ?? [];
+    console.log(`[${provider.deployment}] ${provider.id} — ${provider.name} (${list.length} models)`);
+    for (const model of list.slice(0, 12)) {
+      const marker = model.fullId === defaultModel.fullId ? '*' : ' ';
+      const ctxLabel = `${Math.round(model.limits.contextWindow / 1024)}k`;
+      const efforts = model.capabilities.reasoningEfforts?.join('/');
+      const reasoningTag = efforts ? ` reasoning:${efforts}` : model.capabilities.reasoning ? ' reasoning' : '';
+      console.log(`  ${marker} ${model.fullId}  (ctx=${ctxLabel}${reasoningTag})`);
+    }
+    if (list.length > 12) {
+      console.log(`    ... and ${list.length - 12} more models`);
+    }
+  }
+}
+
+/** 校验并解析 `--reasoning-effort` 命令行参数。 */
+function parseReasoningEffortFlag(raw: string | undefined): ReasoningEffort | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = parseReasoningEffort(raw);
+  if (!parsed) {
+    throw new Error(
+      `Invalid --reasoning-effort value: ${raw} (expected one of: none, low, medium, high, max, xhigh)`
+    );
+  }
+  return parsed;
+}
+
+/** 格式化模型标识与思考强度标签。 */
+function formatActiveModelLabel(fullId: string, effort?: ReasoningEffort): string {
+  return effort ? `${fullId} [${effort}]` : fullId;
 }
 
 /** 校验并解析 `--max-steps` 正整数参数，未指定时默认 40。 */

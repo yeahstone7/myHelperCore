@@ -2,12 +2,23 @@ import type { StreamConsumer } from './consumer.ts';
 import type { AgentPromptInput } from './context.ts';
 import type { EventBus } from './event.ts';
 import type { AgentFeature } from './feature.ts';
+import type { ModelContract, ReasoningEffort } from './model.ts';
 import type { CompactionConfig, CompactionProducer } from './producer.ts';
 import type { DomainToolSpec } from './tools.ts';
 
 /** 长驻会话（大循环）的配置契约：不含单次提示词，会话启动后由外部事件驱动运行。 */
 export interface AgentSessionOptions {
   cwd: string;
+  /** 可选：显式指定模型实例或 `<provider>/<model>` 引用（省略时使用全局默认模型）。 */
+  model?: ModelContract | string;
+  /** 可选：覆盖本次会话的思考强度档位（如 high / max / low / none）。 */
+  reasoningEffort?: ReasoningEffort;
+  /** 可选：覆盖本次会话的单步思考链路 Token 预算上限。 */
+  thinkingBudget?: number;
+  /** 可选：覆盖本次会话的单步最大输出 Token 上限。 */
+  maxOutputTokens?: number;
+  /** 可选：是否在多轮推理请求中向服务端回传历史思维链（reasoning_content），默认 true。 */
+  preserveReasoning?: boolean;
   /** 单次大循环内允许的最大 LLM 推理轮次，默认 40。 */
   maxSteps?: number;
   /** 是否在每轮结束后向 stderr 打印耗时与 Token 进度日志。 */

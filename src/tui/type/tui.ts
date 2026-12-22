@@ -1,10 +1,18 @@
 import type { Box, Container, Text, TUI } from '@earendil-works/pi-tui';
-import type { AgentSession, AgentSessionOptions } from '../../core/contract/index.ts';
+import type {
+  AgentSession,
+  AgentSessionOptions,
+  ReasoningEffort,
+} from '../../core/contract/index.ts';
 import type { SkillSpec } from '../../features/skill/index.ts';
 
 /** 启动 pi-tui 交互界面的配置参数。 */
 export interface PiTuiAppOptions {
   cwd: string;
+  /** 可选：启动时指定的标准模型引用（`<provider>/<model>`），省略时使用全局默认模型。 */
+  model?: string;
+  /** 可选：覆盖启动时的思考强度档位（如 `high`）。 */
+  reasoningEffort?: ReasoningEffort;
   /** 可选：指定自定义 skills 目录（省略时自动加载仓库 skills/ 与工作区 <cwd>/skills/）。 */
   skillsDir?: string;
   /** 单次大循环最大推理轮次，默认 40。 */

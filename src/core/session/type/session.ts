@@ -7,6 +7,7 @@ import type {
   CompactionProducer,
   CompactionResult,
   EventBus,
+  ModelDescriptor,
   StreamConsumer,
 } from '../../contract/index.ts';
 
@@ -16,6 +17,8 @@ export interface AgentSessionRuntimeOptions {
   context: AgentContext;
   consumer: StreamConsumer;
   producer: AgentProducer;
+  /** 可选：当前会话绑定的标准模型元信息快照（供外层 TUI/CLI 展示）。 */
+  model?: ModelDescriptor;
   /** 可选：独立上下文压缩生产器，用于手动 compact() 及高水位自动压缩。 */
   compactor?: CompactionProducer;
   /** 可选：自动上下文压缩阈值与开关配置。 */

@@ -19,3 +19,13 @@ export function getDefaultLogsDir(): string {
 export function getDefaultToolOutputsDir(): string {
   return path.join(getMyHelperHome(), 'tool-outputs');
 }
+
+/** 返回云端实时模型目录（`models.dev`）的本地磁盘缓存路径（`<MYHELPER_HOME>/cache/models-dev.json`）。 */
+export function getDefaultModelsCachePath(): string {
+  return path.join(getMyHelperHome(), 'cache', 'models-dev.json');
+}
+
+/** 返回用户级模型与本地节点配置文件路径（`<MYHELPER_HOME>/models.json`）。 */
+export function getDefaultModelsConfigPath(): string {
+  return path.join(getMyHelperHome(), 'models.json');
+}

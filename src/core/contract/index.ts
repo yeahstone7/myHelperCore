@@ -4,6 +4,7 @@ export type * from './consumer.ts';
 export type * from './context.ts';
 export type * from './event.ts';
 export type * from './feature.ts';
+export type * from './model.ts';
 export type * from './producer.ts';
 export type * from './session.ts';
 export type * from './tools.ts';

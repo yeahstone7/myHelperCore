@@ -1,5 +1,5 @@
 import type { LanguageModel, ModelMessage, StepResult, ToolSet } from 'ai';
-import type { StepMetric, ToolCallMetric } from '../../contract/agent.ts';
+import type { ModelProviderOptions, StepMetric, ToolCallMetric } from '../../contract/index.ts';
 
 /** AiSdkAgentProducer 具体实现的构造配置。 */
 export interface AgentProducerOptions {
@@ -11,6 +11,10 @@ export interface AgentProducerOptions {
   maxSteps?: number;
   /** 可选：单步最大输出 Token 上限（含推理链路与正文）。 */
   maxOutputTokens?: number;
+  /** 可选：透传给 Vercel AI SDK `streamText` 的原生厂商扩展选项（如 Anthropic/OpenAI/Google 思考配置）。 */
+  providerOptions?: ModelProviderOptions;
+  /** 可选：是否在每轮推理请求中回传历史 assistant 的思考内容（reasoning），默认 true。 */
+  preserveReasoning?: boolean;
   /** 是否在每轮结束后向 stderr 打印耗时与 Token 进度日志。 */
   verbose?: boolean;
   /** 可选：verbose 日志行首前缀（如 'step' 或 'base step'），默认 'step'。 */

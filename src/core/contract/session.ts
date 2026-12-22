@@ -1,6 +1,7 @@
 import type { AgentRunResult } from './agent.ts';
 import type { AgentContext, AgentPromptInput } from './context.ts';
 import type { EventBus, MessageDeliveryMode } from './event.ts';
+import type { ModelDescriptor } from './model.ts';
 import type { CompactionResult } from './producer.ts';
 
 /** 长驻会话的显式互斥运行状态：驱动运行中消息分流、压缩互斥与急停安全边界。 */
@@ -24,6 +25,8 @@ export interface AgentSession {
   readonly context: AgentContext;
   /** 当前会话状态机所处状态（idle / running / compacting / aborting / closed）。 */
   readonly state: AgentSessionState;
+  /** 可选：当前会话绑定的标准模型元数据快照（用于状态栏展示与诊断）。 */
+  readonly model?: ModelDescriptor;
   /** 发送输入并按指定投递模式（默认 followUp）驱动或转向大循环，返回对应轮次的汇总结果。 */
   send(input: AgentPromptInput, options?: SendMessageOptions): Promise<AgentRunResult>;
   /** 可选：急停当前在途推理/工具/压缩并清空尚未启动的排队任务，会话本身保持存活可继续对话。 */

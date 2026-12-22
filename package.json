@@ -12,6 +12,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.127",
+    "@ai-sdk/google": "^4.0.148",
+    "@ai-sdk/openai": "^4.0.143",
     "@ai-sdk/openai-compatible": "latest",
     "@earendil-works/pi-tui": "^1.10.0",
     "ai": "latest",

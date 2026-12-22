@@ -1,9 +1,13 @@
 import type { LanguageModel, LanguageModelUsage } from 'ai';
-import type { CompactionStrategy } from '../../contract/index.ts';
+import type { CompactionStrategy, ModelProviderOptions } from '../../contract/index.ts';
 
 /** AiSdkCompactionProducer 具体实现的构造配置。 */
 export interface AiSdkCompactionProducerOptions {
   model: LanguageModel;
+  /** 可选：透传给 `generateText` 的原生厂商扩展选项（保证 Fork 压缩与主请求一致）。 */
+  providerOptions?: ModelProviderOptions;
+  /** 可选：Fork 压缩时是否与主推理一致保留历史 assistant 思考内容，默认 true。 */
+  preserveReasoning?: boolean;
   /** 写入上下文的摘要块唯一标识，默认 `context:summary`。 */
   summaryId?: string;
   /** 超窗降级走独立摘要时的最大历史文本字符预算，默认 60000。 */

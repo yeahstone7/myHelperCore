@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { defaultModel, parseReasoningEffort } from './core/shared/model.ts';
 import { startPiTuiApp } from './tui/app.ts';
 
 /**
@@ -11,6 +12,8 @@ async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       cwd: { type: 'string', default: '.' },
+      model: { type: 'string', short: 'm' },
+      'reasoning-effort': { type: 'string' },
       skills: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -18,9 +21,22 @@ async function main(): Promise<void> {
   });
 
   if (values.help) {
-    console.log('npm run tui -- [--cwd=DIR] [--skills=DIR]');
-    console.log('Launch the interactive pi-tui interface for myHelperCore.');
+    console.log(
+      'npm run tui -- [--cwd=DIR] [--model=<provider>/<model>] [--reasoning-effort=none|low|medium|high|max|xhigh] [--skills=DIR]'
+    );
+    console.log(
+      `Launch the interactive pi-tui interface for myHelperCore (default: ${defaultModel.fullId} [${defaultModel.defaultCallOptions.reasoningEffort ?? 'default'}]).`
+    );
     return;
+  }
+
+  const reasoningEffort = values['reasoning-effort']
+    ? parseReasoningEffort(values['reasoning-effort'])
+    : undefined;
+  if (values['reasoning-effort'] && !reasoningEffort) {
+    throw new Error(
+      `Invalid --reasoning-effort value: ${values['reasoning-effort']} (expected one of: none, low, medium, high, max, xhigh)`
+    );
   }
 
   const cwd = resolve(values.cwd);
@@ -28,7 +44,12 @@ async function main(): Promise<void> {
     throw new Error('Expected a workspace directory');
   }
 
-  await startPiTuiApp({ cwd, skillsDir: values.skills });
+  await startPiTuiApp({
+    cwd,
+    ...(values.model ? { model: values.model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    skillsDir: values.skills,
+  });
 }
 
 await main();

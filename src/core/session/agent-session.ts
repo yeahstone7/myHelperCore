@@ -10,6 +10,7 @@ import type {
   CompactionResult,
   EventBus,
   MessageDeliveryMode,
+  ModelDescriptor,
   ModelStepCompletedEvent,
   SendMessageOptions,
   StreamConsumer,
@@ -36,6 +37,7 @@ const DEFAULT_RESERVE_TOKENS = 16_384;
 export class AgentSessionRuntime implements AgentSession {
   readonly bus: EventBus;
   readonly context: AgentContext;
+  readonly model?: ModelDescriptor;
   private readonly consumer: StreamConsumer;
   private readonly producer: AgentProducer;
   private readonly compactor?: CompactionProducer;
@@ -76,6 +78,7 @@ export class AgentSessionRuntime implements AgentSession {
   constructor(options: AgentSessionRuntimeOptions) {
     this.bus = options.bus;
     this.context = options.context;
+    this.model = options.model;
     this.consumer = options.consumer;
     this.producer = options.producer;
     this.compactor = options.compactor;

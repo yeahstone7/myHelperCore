@@ -6,11 +6,13 @@ import type {
   CompactOptions,
   ContextSnippet,
   EventBus,
+  ModelProviderOptions,
 } from '../contract/index.ts';
 import type {
   AiSdkCompactionProducerOptions,
   SummaryGenerationResult,
 } from './type/compaction.ts';
+import { stripReasoningPartsFromMessages } from './agent-loop.ts';
 
 /** 默认写入上下文的压缩摘要块 ID（跨多次压缩幂等覆盖更新）。 */
 export const DEFAULT_SUMMARY_SNIPPET_ID = 'context:summary';
@@ -25,12 +27,16 @@ const MAX_SERIALIZED_ITEM_CHARS = 6_000;
  */
 export class AiSdkCompactionProducer implements CompactionProducer {
   private readonly model: LanguageModel;
+  private readonly providerOptions?: ModelProviderOptions;
+  private readonly preserveReasoning: boolean;
   private readonly summaryId: string;
   private readonly maxFallbackChars: number;
 
   /** 初始化压缩生产器，绑定底层模型与摘要块配置。 */
   constructor(options: AiSdkCompactionProducerOptions) {
     this.model = options.model;
+    this.providerOptions = options.providerOptions;
+    this.preserveReasoning = options.preserveReasoning !== false;
     this.summaryId = options.summaryId ?? DEFAULT_SUMMARY_SNIPPET_ID;
     this.maxFallbackChars = options.maxFallbackChars ?? DEFAULT_MAX_FALLBACK_CHARS;
   }
@@ -109,12 +115,16 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       const material = context.snapshotMaterial
         ? await context.snapshotMaterial()
         : await context.prepare(0);
+      const prefixMessages = this.preserveReasoning
+        ? material.messages
+        : stripReasoningPartsFromMessages(material.messages);
       const result = await generateText({
         model: this.model,
         instructions: material.instructions,
-        messages: [...material.messages, { role: 'user', content: buildForkCompactPrompt(focus) }],
+        messages: [...prefixMessages, { role: 'user', content: buildForkCompactPrompt(focus) }],
         tools: material.tools,
         toolChoice: 'none',
+        ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
         ...(signal ? { abortSignal: signal } : {}),
       });
       const summary = result.text.trim();
@@ -136,6 +146,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       model: this.model,
       system: STANDALONE_COMPACT_SYSTEM,
       prompt: buildStandaloneCompactPrompt(transcript, focus),
+      ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
       ...(signal ? { abortSignal: signal } : {}),
     });
     const summary = fallback.text.trim();

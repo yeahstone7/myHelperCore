@@ -18,7 +18,7 @@ import { InMemoryEventBus } from '../src/core/event/bus.ts';
 import { AiSdkAgentProducer } from '../src/core/producer/agent-loop.ts';
 import { AgentSessionRuntime } from '../src/core/session/agent-session.ts';
 import { attachFeatures, collectFeatureTools } from '../src/core/shared/feature-host.ts';
-import { localModel, OMLX_MODEL } from '../src/core/shared/model.ts';
+import { resolveSessionModel } from '../src/core/shared/model.ts';
 import { execBash, execEdit, execRead, execWrite } from '../src/core/shared/tools.ts';
 
 /**
@@ -27,7 +27,17 @@ import { execBash, execEdit, execRead, execWrite } from '../src/core/shared/tool
 export async function createBaseSession(options: AgentSessionOptions): Promise<AgentSession> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 事件源层与原材料层：收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅
+  // 1. 解析标准模型、收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅
+  const resolvedModel = await resolveSessionModel(options.model, {
+    ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.thinkingBudget !== undefined ? { thinkingBudget: options.thinkingBudget } : {}),
+    ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
+    ...(options.preserveReasoning !== undefined
+      ? { preserveReasoning: options.preserveReasoning }
+      : {}),
+  });
+  const modelExec = resolvedModel.toExecutionConfig();
+
   const eventBus = options.eventBus ?? new InMemoryEventBus();
   const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
   const context = createBaseContext({ ...options, extraTools });
@@ -36,10 +46,13 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
   // 2. 消费层与生产层：组装并行 ToolCallConsumer 与主线 AiSdkAgentProducer
   const consumer = createBaseConsumer(cwd, extraTools, eventBus, streamConsumer);
   const producer = new AiSdkAgentProducer({
-    model: localModel,
-    modelName: OMLX_MODEL,
+    model: modelExec.languageModel,
+    modelName: modelExec.modelName,
     cwd,
     maxSteps,
+    preserveReasoning: modelExec.preserveReasoning,
+    ...(modelExec.maxOutputTokens !== undefined ? { maxOutputTokens: modelExec.maxOutputTokens } : {}),
+    ...(modelExec.providerOptions !== undefined ? { providerOptions: modelExec.providerOptions } : {}),
     verbose,
     logPrefix: 'base step',
     initialInnerHelperCalls: { read: 0, write: 0, edit: 0, bash: 0 },
@@ -56,7 +69,7 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
       source: 'system',
       timestamp: Date.now(),
       payload: {
-        model: OMLX_MODEL,
+        model: modelExec.modelName,
         cwd,
         instructions: baseInstructions,
       },
@@ -68,6 +81,7 @@ export async function createBaseSession(options: AgentSessionOptions): Promise<A
       context,
       consumer,
       producer,
+      model: resolvedModel.toDescriptor(),
       onClose: () => {
         cleanupFeatures();
         detachContext();

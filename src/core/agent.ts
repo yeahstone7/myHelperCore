@@ -14,11 +14,8 @@ import { AiSdkCompactionProducer } from './producer/compaction.ts';
 import { AgentSessionRuntime } from './session/agent-session.ts';
 import { attachFeatures, collectFeatureTools } from './shared/feature-host.ts';
 import {
-  localModel,
-  OMLX_COMPACT_RESERVE_TOKENS,
-  OMLX_CONTEXT_WINDOW,
-  OMLX_MAX_OUTPUT_TOKENS,
-  OMLX_MODEL,
+  DEFAULT_COMPACT_RESERVE_TOKENS,
+  resolveSessionModel,
 } from './shared/model.ts';
 
 /**
@@ -29,7 +26,18 @@ import {
 export async function createAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 事件源层与原材料层：建立强类型 EventBus，收集扩展特性领域工具并绑定上下文订阅
+  // 1. 解析本会话标准模型与执行配置，建立强类型 EventBus、收集领域工具并绑定上下文订阅
+  const resolvedModel = await resolveSessionModel(options.model, {
+    ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.thinkingBudget !== undefined ? { thinkingBudget: options.thinkingBudget } : {}),
+    ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
+    ...(options.preserveReasoning !== undefined
+      ? { preserveReasoning: options.preserveReasoning }
+      : {}),
+  });
+  const modelExec = resolvedModel.toExecutionConfig();
+  const modelDescriptor = resolvedModel.toDescriptor();
+
   const eventBus = options.eventBus ?? new InMemoryEventBus();
   const extraTools = collectFeatureTools(options.extraTools, features, eventBus);
   const context = createCodeModeContext({ ...options, extraTools });
@@ -47,18 +55,33 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
     ? new CompositeStreamConsumer([streamConsumer, runJsConsumer])
     : runJsConsumer;
   const producer = new AiSdkAgentProducer({
-    model: localModel,
-    modelName: OMLX_MODEL,
+    model: modelExec.languageModel,
+    modelName: modelExec.modelName,
     cwd,
     maxSteps,
-    maxOutputTokens: OMLX_MAX_OUTPUT_TOKENS,
+    preserveReasoning: modelExec.preserveReasoning,
+    ...(modelExec.maxOutputTokens !== undefined ? { maxOutputTokens: modelExec.maxOutputTokens } : {}),
+    ...(modelExec.providerOptions !== undefined ? { providerOptions: modelExec.providerOptions } : {}),
     verbose,
   });
-  const compactor = options.compactor ?? new AiSdkCompactionProducer({ model: localModel });
+  const compactor =
+    options.compactor ??
+    new AiSdkCompactionProducer({
+      model: modelExec.languageModel,
+      preserveReasoning: modelExec.preserveReasoning,
+      ...(modelExec.providerOptions !== undefined
+        ? { providerOptions: modelExec.providerOptions }
+        : {}),
+    });
+  const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
+  const defaultReserve = Math.min(
+    DEFAULT_COMPACT_RESERVE_TOKENS,
+    Math.max(1_024, Math.floor(contextWindow / 4))
+  );
   const compaction = {
     enabled: options.compaction?.enabled ?? true,
-    contextWindow: options.compaction?.contextWindow ?? OMLX_CONTEXT_WINDOW,
-    reserveTokens: options.compaction?.reserveTokens ?? OMLX_COMPACT_RESERVE_TOKENS,
+    contextWindow,
+    reserveTokens: options.compaction?.reserveTokens ?? defaultReserve,
   };
 
   // 3. 挂载扩展特性、发射 session.started 初始元信息并启动大循环会话；异常时回滚已建资源
@@ -72,7 +95,7 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
       source: 'system',
       timestamp: Date.now(),
       payload: {
-        model: OMLX_MODEL,
+        model: modelExec.modelName,
         cwd,
         instructions: baseInstructions,
       },
@@ -84,6 +107,7 @@ export async function createAgentSession(options: AgentSessionOptions): Promise<
       context,
       consumer,
       producer,
+      model: modelDescriptor,
       compactor,
       compaction,
       onClose: () => {

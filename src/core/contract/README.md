@@ -16,6 +16,7 @@ flowchart TD
     PRD["src/core/producer/ 生产层 (单次小循环 ReAct + 发射 run.completed)"]
     SES["src/core/session/ 会话层 (外部事件驱动的大循环 + 串行队列 + session.ended)"]
     CON["src/core/consumer/ 消费层 (展示 / 执行工具与沙箱 / 发射 tool.completed)"]
+    MOD["src/core/model/ 模型与供应商层 (BaseProvider/BaseModel + 云端实时目录 + 本地动态发现)"]
     SHR["src/core/shared/ Core 基础共享设施 (feature-host / tools / model / metrics)"]
     FEA["src/features/* 独立特性扩展 (如 skill/，仅面向 AgentFeature 编程)"]
     ASM["装配入口 (src/core/agent.ts / base/agent.ts / src/index.ts)"]
@@ -25,6 +26,7 @@ flowchart TD
     PRD -->|import type| C
     SES -->|import type| C
     CON -->|import type| C
+    MOD -->|import type| C
     SHR -->|import type| C
     FEA -->|import type| C
 
@@ -33,6 +35,7 @@ flowchart TD
     ASM --> PRD
     ASM --> SES
     ASM --> CON
+    ASM --> MOD
     ASM --> SHR
     ASM -. 可选挂载 features .-> FEA
 ```
@@ -94,6 +97,7 @@ sequenceDiagram
 | [event.ts](./event.ts) | `AgentEvent`、`EventSource`、`EventEmitter`、`EventBus` | 事件源契约：只读订阅与强类型 Schema 发射 |
 | [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet、槽位投影渲染与无副作用热前缀快照（`snapshotMaterial`） |
 | [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)` 与 `getTools(emitter)` 无侵入扩展 |
+| [model.ts](./model.ts) | `ModelContract`、`ModelProviderContract`、`ModelRegistryContract`、`ModelDescriptor` | 模型与供应商抽象契约：统一云端实时目录模型与本地动态发现模型的能力、窗口上限与执行参数 |
 | [producer.ts](./producer.ts) | `AgentProducer`、`CompactionProducer`、`CompactionConfig` | 生产层契约：驱动单次小循环（ReAct Loop）与独立上下文压缩生产器 |
 | [session.ts](./session.ts) | `AgentSession`、`AgentSessionState`、`SendMessageOptions` | 会话层契约：5 态显式状态机、`followUp/steer/interrupt` 投递分流、全链路急停 `abort()` 与统一关闭 |
 | [consumer.ts](./consumer.ts) | `StreamConsumer`、`StreamChunk`、`ToolExecutionRecord` | 消费层契约：流展示、工具执行与领域事件发射 |

@@ -20,10 +20,16 @@ import type {
   AgentRunResult,
   AgentSession,
   ContextCompactedEvent,
+  ModelDescriptor,
+  ReasoningEffort,
   Unsubscribe,
 } from '../core/contract/index.ts';
 import { requestedCalls } from '../core/shared/metrics.ts';
-import { OMLX_MODEL } from '../core/shared/model.ts';
+import {
+  defaultModel,
+  defaultModelRegistry,
+  parseReasoningEffort,
+} from '../core/shared/model.ts';
 import { createChecklistFeature } from '../features/checklist/index.ts';
 import { createJsonlLoggerFeature } from '../features/logger/index.ts';
 import { createSkillFeature, loadSkillsFromDirs, type SkillSpec } from '../features/skill/index.ts';
@@ -70,7 +76,10 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     onStatus: (message) => activeLoader?.setMessage(message),
   });
 
-  // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear 时重建全新会话与日志）
+  // 创建长驻 AgentSession 与对应 JSONL 日志文件（支持 /clear 与 /model 切换时重建会话）
+  let activeModelRef: string | undefined = options.model;
+  let activeReasoningEffort: ReasoningEffort | undefined = options.reasoningEffort;
+  let activeModelDescriptor: ModelDescriptor = defaultModel.toDescriptor();
   let logFilePath = '';
   let unsubCompacted: Unsubscribe | null = null;
   const openSession = async () => {
@@ -86,10 +95,13 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
 
     const next = await sessionFactory({
       cwd,
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      ...(activeReasoningEffort ? { reasoningEffort: activeReasoningEffort } : {}),
       maxSteps: options.maxSteps,
       streamConsumer,
       features,
     });
+    activeModelDescriptor = next.model ?? defaultModel.toDescriptor();
     unsubCompacted = next.bus.on('context.compacted', (event) => {
       const inTok = event.payload.usage?.inputTokens ?? 0;
       const outTok = event.payload.usage?.outputTokens ?? 0;
@@ -111,10 +123,10 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
   tui.addChild(statusBar);
 
   const renderHeader = () => {
-    transcript.addChild(buildBannerBox(cwd, skills, logFilePath));
+    transcript.addChild(buildBannerBox(cwd, skills, logFilePath, activeModelDescriptor));
   };
   const updateStatusBar = () => {
-    statusBar.setText(formatStatusBar(cwd, stats));
+    statusBar.setText(formatStatusBar(cwd, stats, activeModelDescriptor));
     tui.requestRender();
   };
 
@@ -199,6 +211,12 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
       return;
     }
 
+    if (cmd === '/model') {
+      const args = command.slice(cmd.length).trim();
+      await handleModelCommand(args);
+      return;
+    }
+
     if (cmd === '/skills') {
       transcript.addChild(new Spacer(1));
       transcript.addChild(new Text(formatSkillsText(skills), 1, 0));
@@ -238,6 +256,92 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
     }
 
     await runTurn(command);
+  }
+
+  /** 处理 `/model` 斜杠命令：列出已配置云端/本地模型、刷新目录或切换当前模型并重建会话。 */
+  async function handleModelCommand(rawArgs: string): Promise<void> {
+    if (!rawArgs || rawArgs === 'refresh') {
+      const refresh = rawArgs === 'refresh';
+      busy = true;
+      editor.disableSubmit = true;
+      activeLoader = new Loader(
+        tui,
+        styles.cyan,
+        styles.gray,
+        refresh ? 'Refreshing cloud catalog & local models...' : 'Loading models...'
+      );
+      loaderSlot.addChild(new Spacer(1));
+      loaderSlot.addChild(activeLoader);
+      activeLoader.start();
+      tui.requestRender();
+      try {
+        const text = await formatModelsListText(activeModelDescriptor, refresh);
+        transcript.addChild(new Spacer(1));
+        transcript.addChild(new Text(text, 1, 0));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        transcript.addChild(new Spacer(1));
+        transcript.addChild(new Text(styles.boldRed(`✗ Model list error: ${message}`), 1, 0));
+      } finally {
+        stopLoader(loaderSlot, activeLoader);
+        activeLoader = null;
+        busy = false;
+        editor.disableSubmit = false;
+        tui.requestRender();
+      }
+      return;
+    }
+
+    const parts = rawArgs.split(/\s+/);
+    const nextRef = parts[0]!;
+    const rawEffort = parts[1];
+    const parsedEffort = rawEffort ? parseReasoningEffort(rawEffort) : undefined;
+    if (rawEffort && !parsedEffort) {
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(
+        new Text(
+          styles.boldRed(
+            `✗ Invalid reasoning effort "${rawEffort}". Expected: none | low | medium | high | max | xhigh`
+          ),
+          1,
+          0
+        )
+      );
+      tui.requestRender();
+      return;
+    }
+
+    busy = true;
+    editor.disableSubmit = true;
+    try {
+      const resolved = await defaultModelRegistry.resolveModel(
+        nextRef,
+        parsedEffort ? { reasoningEffort: parsedEffort } : undefined
+      );
+      activeModelRef = resolved.fullId;
+      activeReasoningEffort = parsedEffort ?? resolved.defaultCallOptions.reasoningEffort;
+      await session.close();
+      session = await openSession();
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(
+        new Text(
+          styles.cyan(
+            `✓ Switched model to ${formatModelLabel(activeModelDescriptor)} (ctx ${Math.round(activeModelDescriptor.limits.contextWindow / 1024)}k, ${activeModelDescriptor.deployment}) — started a fresh session.`
+          ),
+          1,
+          0
+        )
+      );
+      updateStatusBar();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      transcript.addChild(new Spacer(1));
+      transcript.addChild(new Text(styles.boldRed(`✗ Model switch error: ${message}`), 1, 0));
+      tui.requestRender();
+    } finally {
+      busy = false;
+      editor.disableSubmit = false;
+    }
   }
 
   /** 触发一次手动上下文压缩并展示加载状态或空操作/错误反馈。 */
@@ -329,7 +433,12 @@ export async function startPiTuiApp(options: PiTuiAppOptions): Promise<void> {
 }
 
 /** 构造顶部会话欢迎横幅卡片。 */
-function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: string): Box {
+function buildBannerBox(
+  cwd: string,
+  skills: readonly SkillSpec[],
+  logFilePath: string,
+  model: ModelDescriptor
+): Box {
   const box = new Box(1, 0, styles.cardBg);
   const skillLabel = skills.length > 0 ? skills.map((s) => s.name).join(', ') : 'none';
   const cwdRoot = path.resolve(cwd);
@@ -337,11 +446,11 @@ function buildBannerBox(cwd: string, skills: readonly SkillSpec[], logFilePath: 
     logFilePath === cwdRoot || logFilePath.startsWith(cwdRoot + path.sep);
   const displayLog = insideCwd ? path.relative(cwdRoot, logFilePath) || logFilePath : logFilePath;
   const lines = [
-    `${styles.boldCyan('myHelperCore')} ${styles.gray('·')} ${styles.bold(OMLX_MODEL)}`,
+    `${styles.boldCyan('myHelperCore')} ${styles.gray('·')} ${styles.bold(formatModelLabel(model))} ${styles.gray(`[${model.deployment}]`)}`,
     styles.gray(`cwd: ${cwd} · skills: [${skillLabel}]`),
     styles.gray(`log: ${displayLog}`),
     styles.gray(
-      'Enter send · Shift+Enter newline · Esc stop · @ files · /help /skills /compact /log /clear /exit · Ctrl+C quit'
+      'Enter send · Shift+Enter newline · Esc stop · @ files · /model /help /skills /compact /log /clear /exit · Ctrl+C quit'
     ),
   ];
   box.addChild(new Text(lines.join('\n'), 0, 0));
@@ -356,10 +465,10 @@ function buildUserBox(prompt: string): Box {
 }
 
 /** 构造底部单行状态栏文本。 */
-function formatStatusBar(cwd: string, stats: TuiRuntimeStats): string {
+function formatStatusBar(cwd: string, stats: TuiRuntimeStats, model: ModelDescriptor): string {
   const dirName = path.basename(cwd) || cwd;
   return styles.gray(
-    `myHelperCore · ${OMLX_MODEL} · ${dirName} · turns:${stats.turns} · tokens:${stats.totalTokens.toLocaleString()} · @ files · / commands`
+    `myHelperCore · ${formatModelLabel(model)} · ${dirName} · turns:${stats.turns} · tokens:${stats.totalTokens.toLocaleString()} · @ files · / commands`
   );
 }
 
@@ -391,6 +500,7 @@ function stopLoader(loaderSlot: Container, loader: Loader | null): void {
 /** 定义输入框 `/` 触发的内置斜杠命令补全清单。 */
 function buildSlashCommands(): SlashCommand[] {
   return [
+    { name: 'model', description: 'List or switch cloud/local model (/model [provider/id [effort]|refresh])' },
     { name: 'help', description: 'Show keyboard shortcuts and slash commands' },
     { name: 'skills', description: 'List loaded skills from skills/ directories' },
     { name: 'compact', description: 'Compact history into a handoff summary (optional focus)' },
@@ -408,12 +518,60 @@ function formatHelpText(): string {
     `${styles.cyan('Shift+Enter')}     Insert newline`,
     `${styles.cyan('Esc')}             Abort active turn / tool`,
     `${styles.cyan('@<query>')}        Fuzzy file picker in workspace`,
+    `${styles.cyan('/model [ref]')}    List, refresh, or switch cloud/local model`,
     `${styles.cyan('/skills')}         List loaded skills`,
     `${styles.cyan('/compact [focus]')} Compact history via Cache-Safe Fork`,
     `${styles.cyan('/log')}            Show JSONL session log path`,
     `${styles.cyan('/clear')}          Clear history and reset session`,
     `${styles.cyan('/exit / Ctrl+C')}  Close sandbox and quit`,
   ].join('\n');
+}
+
+/** 格式化标准模型标题（`<provider>/<model>` + 可选思考强度徽标）。 */
+function formatModelLabel(model: ModelDescriptor): string {
+  const effort = model.defaultCallOptions.reasoningEffort;
+  return effort ? `${model.fullId} (${effort})` : model.fullId;
+}
+
+/** 汇总当前激活模型与所有已配置云端/本地供应商的模型列表文本（供 `/model` 展示）。 */
+async function formatModelsListText(active: ModelDescriptor, refresh: boolean): Promise<string> {
+  if (refresh) {
+    await defaultModelRegistry.refreshCloudCatalog();
+  }
+  const models = await defaultModelRegistry.listModels({ configuredOnly: true, refresh });
+  const grouped = new Map<string, typeof models>();
+  for (const m of models) {
+    const bucket = grouped.get(m.providerId) ?? [];
+    bucket.push(m);
+    grouped.set(m.providerId, bucket);
+  }
+
+  const lines = [
+    `${styles.boldCyan('Active model')}: ${styles.bold(formatModelLabel(active))} ${styles.gray(`[${active.deployment}, ctx=${Math.round(active.limits.contextWindow / 1024)}k]`)}`,
+    styles.gray('Switch with `/model <provider>/<model> [effort]` or `/model refresh`.'),
+  ];
+
+  for (const provider of defaultModelRegistry.listProviders({ configuredOnly: true })) {
+    const list = grouped.get(provider.id) ?? [];
+    const tag = provider.deployment === 'cloud' ? styles.cyan('[cloud]') : styles.green('[local]');
+    lines.push('', `${tag} ${styles.bold(provider.id)} ${styles.gray(`— ${provider.name} (${list.length})`)}`);
+    if (list.length === 0) {
+      lines.push(styles.gray('  (no models discovered — ensure local server is running)'));
+      continue;
+    }
+    for (const model of list.slice(0, 8)) {
+      const mark = model.fullId === active.fullId ? styles.green('*') : ' ';
+      const ctx = `${Math.round(model.limits.contextWindow / 1024)}k`;
+      const efforts = model.capabilities.reasoningEfforts?.join('/');
+      const meta = efforts ? `ctx=${ctx}, effort=${efforts}` : `ctx=${ctx}`;
+      lines.push(`  ${mark} ${model.fullId} ${styles.gray(`(${meta})`)}`);
+    }
+    if (list.length > 8) {
+      lines.push(styles.gray(`    ... and ${list.length - 8} more`));
+    }
+  }
+
+  return lines.join('\n');
 }
 
 /** 格式化 `/skills` 已加载技能清单文本。 */

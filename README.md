@@ -14,6 +14,7 @@ src/
 │   │   ├── event.ts              # 事件源契约：AgentEvent、EventSource、EventEmitter、EventBus
 │   │   ├── context.ts            # 原材料契约：AgentContext、ContextSnippet、BlockSnippet、StepMaterial
 │   │   ├── feature.ts            # 可插拔特性契约：AgentFeature（事件总线 + 领域工具双插座）
+│   │   ├── model.ts              # 模型与供应商契约：ModelContract、ModelProviderContract、ModelRegistryContract
 │   │   ├── producer.ts           # 生产层契约：AgentProducer（单次小循环）
 │   │   ├── session.ts            # 会话层契约：AgentSession（外部事件驱动的大循环）
 │   │   ├── consumer.ts           # 消费层契约：StreamConsumer、StreamChunk、ToolExecutionRecord 等
@@ -46,10 +47,18 @@ src/
 │   │       │   └── runtime.ts    # QuickJS 沙箱运行期内部类型
 │   │       ├── runner.ts         # QuickJsRunner（懒加载 Worker、FIFO 调度、超时/取消、工具分发）
 │   │       └── worker.ts         # Worker 线程内运行 QuickJS WASM 沙箱
+│   ├── model/                    # 【模型与供应商层】BaseProvider/BaseModel + 云端实时目录 + 本地自研适配
+│   │   ├── type/                 # catalog.ts（models.dev 类型）与 config.ts（配置/覆盖类型）
+│   │   ├── base.ts               # BaseProvider / BaseModel 抽象基类与 clampThinkingBudget
+│   │   ├── cloud/                # models.dev 实时目录缓存 + @ai-sdk/* 协议适配 + CloudProvider/CloudModel
+│   │   ├── local/                # 自研本地部署后端：LocalProvider + OmlxProvider / OllamaProvider / 通用 OpenAI 兼容
+│   │   ├── config.ts             # ~/.myhelper/models.json Zod 配置加载器
+│   │   └── registry.ts           # ModelRegistry（<provider>/<model> 解析、短别名与云端按需水合）
 │   └── shared/                   # 【Core 共享基础设施】仅向内依赖 src/core/contract/
 │       ├── feature-host.ts       # AgentFeature 通用插件宿主（工具收集、顺序挂载、逆序解绑与回滚）
 │       ├── tools.ts              # 宿主基础工具实现（read / write / edit / bash）
-│       ├── model.ts              # OpenAI-compatible / oMLX 模型接入（读取 .env）
+│       ├── model.ts              # 默认 ModelRegistry 装配（默认 Kimi Code k3.2-flash high）与会话模型解析
+│       ├── paths.ts              # 全局 ~/.myhelper 运行根目录与缓存/配置路径解析
 │       └── metrics.ts            # 跨文件共享的运行指标辅助函数
 ├── features/                     # 【可插拔特性扩展层】全部仅面向 src/core/contract/ 编程
 │   ├── logger/                   # JSONL 会话日志特性（实时落盘全量事件流到 .myhelper/logs/*.jsonl）
@@ -84,12 +93,14 @@ tests/
 ## 快速开始
 
 ```sh
-cp .env.example .env      # 按需填写 OMLX_BASE_URL / OMLX_API_KEY / OMLX_MODEL
+cp .env.example .env      # 填写 KIMI_API_KEY（默认 kimi-code-plan-cn/k3.2-flash，思考强度 high）
 npm install
 npm run typecheck
 npm test
-npm run tui                          # 启动内置 pi-tui 交互界面（流式 Markdown / @ 选文件 / 中文输入原生友好）
+npm run agent -- --list-models       # 查看所有已配置的云端商业模型（实时对接 models.dev）与本地模型
+npm run tui                          # 启动内置 pi-tui 交互界面（支持 /model 实时查看与切换模型）
 npm run agent -- --cwd=. --verbose "检查 package.json，简要概括项目依赖与脚本"
+npm run agent -- --model omlx/Qwen4-35B-A3B-oQ4e-mtp --reasoning-effort xhigh "使用本地 oMLX 模型运行"
 npm run agent -- --cwd=. --verbose   # 不传任务文本即进入纯文本多轮交互式大循环（/exit 或 Ctrl+D 退出）
 ```
 

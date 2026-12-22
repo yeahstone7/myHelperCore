@@ -1,9 +1,10 @@
-import { streamText, type LanguageModel } from 'ai';
+import { pruneMessages, streamText, type LanguageModel, type ModelMessage } from 'ai';
 import type {
   AgentContext,
   AgentProducer,
   AgentRunResult,
   EventBus,
+  ModelProviderOptions,
   ProduceOptions,
   StepMaterial,
   StreamConsumer,
@@ -22,6 +23,8 @@ export class AiSdkAgentProducer implements AgentProducer {
   private readonly cwd: string;
   private readonly maxSteps: number;
   private readonly maxOutputTokens?: number;
+  private readonly providerOptions?: ModelProviderOptions;
+  private readonly preserveReasoning: boolean;
   private readonly verbose: boolean;
   private readonly logPrefix: string;
   /** 每次生产启动时用于拷贝初始化的底层原语计数键模板。 */
@@ -38,6 +41,8 @@ export class AiSdkAgentProducer implements AgentProducer {
     this.cwd = options.cwd;
     this.maxSteps = options.maxSteps ?? 40;
     this.maxOutputTokens = options.maxOutputTokens;
+    this.providerOptions = options.providerOptions;
+    this.preserveReasoning = options.preserveReasoning !== false;
     this.verbose = options.verbose ?? false;
     this.logPrefix = options.logPrefix ?? 'step';
     this.initialInnerHelperCalls = options.initialInnerHelperCalls ?? {
@@ -185,13 +190,18 @@ export class AiSdkAgentProducer implements AgentProducer {
   ): Promise<SingleStepOutput> {
     let streamError: unknown;
 
+    const messages = this.preserveReasoning
+      ? material.messages
+      : stripReasoningPartsFromMessages(material.messages);
+
     // 仅发起单步模型推理：所有模型输出分片统一交由 consumer 消费，透传 abortSignal 支持秒断流
     const result = streamText({
       model: this.model,
       instructions: material.instructions,
-      messages: material.messages,
+      messages,
       tools: material.tools,
       ...(this.maxOutputTokens ? { maxOutputTokens: this.maxOutputTokens } : {}),
+      ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
       ...(signal ? { abortSignal: signal } : {}),
       onChunk: ({ chunk }) => consumer.consume(chunk),
       onError: ({ error }) => {
@@ -352,4 +362,13 @@ async function settleStepSafely(consumer: StreamConsumer, step: number): Promise
 /** 判断异常是否属于标准 AbortError 取消异常。 */
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
+}
+
+/** 使用 Vercel AI SDK 官方 `pruneMessages` 剥离历史 assistant 的思考分片（不修改原始上下文）。 */
+export function stripReasoningPartsFromMessages(messages: readonly ModelMessage[]): ModelMessage[] {
+  return pruneMessages({
+    messages: [...messages],
+    reasoning: 'all',
+    emptyMessages: 'keep',
+  });
 }
