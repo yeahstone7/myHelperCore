@@ -8,7 +8,7 @@ import {
   DEFAULT_OFFLOAD_THRESHOLD_BYTES,
   offloadLargeOutput,
 } from '../src/core/consumer/output-offload.ts';
-import { RunJsConsumer } from '../src/core/consumer/run-js.ts';
+import { RunJsConsumer, SINGLE_TOOL_CALL_HINT } from '../src/core/consumer/run-js.ts';
 import { InMemoryEventBus } from '../src/core/event/bus.ts';
 
 async function useTempHome(t: TestContext): Promise<string> {
@@ -159,4 +159,63 @@ test('RunJsConsumer offloads >10 KiB (including >50 KiB) outputs losslessly and 
   assert.match(sliceText, /row-750:/);
   assert.match(sliceText, /row-751:/);
   assert.match(sliceText, /row-752:/);
+});
+
+test('RunJsConsumer appends SINGLE_TOOL_CALL_HINT only when a successful script invokes exactly 1 tool', async (t) => {
+  await useTempHome(t);
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-runjs-hint-'));
+  const bus = new InMemoryEventBus();
+  const consumer = new RunJsConsumer({ cwd, emitter: bus, outputOffloadBytes: 200 });
+  t.after(async () => {
+    await consumer.close();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const runStep = async (step: number, code: string): Promise<string> => {
+    consumer.beginStep(step);
+    await consumer.consume({
+      type: 'tool-call',
+      toolCallId: `call-${step}`,
+      toolName: 'run_js',
+      input: { code },
+    });
+    await consumer.settleStep(step);
+    const evt = bus.getHistory().find((e) => e.type === 'tool.completed' && e.step === step);
+    assert.ok(evt?.type === 'tool.completed');
+    return String((evt.payload.record.resultPart.output as { value?: unknown }).value ?? '');
+  };
+
+  // 0 次工具调用（纯 JS 计算）：不追加提示
+  const zeroOut = await runStep(0, 'return 1 + 2');
+  assert.equal(zeroOut.includes(SINGLE_TOOL_CALL_HINT), false);
+
+  // 1 次工具调用且正常退出：追加提示
+  const singleOut = await runStep(1, 'return await tools.write({ path: "a.txt", content: "hello" })');
+  assert.equal(singleOut.endsWith(SINGLE_TOOL_CALL_HINT), true);
+
+  // 2 次工具调用（同脚本串行 write + read）：不追加提示
+  const multiOut = await runStep(
+    2,
+    'await tools.write({ path: "b.txt", content: "world" }); return await tools.read({ path: "b.txt" })'
+  );
+  assert.equal(multiOut.includes(SINGLE_TOOL_CALL_HINT), false);
+
+  // 1 次工具调用后脚本报错退出（exitCode !== 0）：不追加提示
+  const failedOut = await runStep(
+    3,
+    'await tools.read({ path: "a.txt" }); throw new Error("fail after 1 call")'
+  );
+  assert.equal(failedOut.includes(SINGLE_TOOL_CALL_HINT), false);
+
+  // 1 次工具调用触发大输出落盘：返回索引卡片带提示，但磁盘原始文件保持无损不含提示
+  await runStep(
+    4,
+    'await tools.write({ path: "big.txt", content: "x".repeat(400) }); await tools.read({ path: "a.txt" })'
+  );
+  const offloadedSingleOut = await runStep(5, 'return await tools.read({ path: "big.txt" })');
+  assert.equal(offloadedSingleOut.endsWith(SINGLE_TOOL_CALL_HINT), true);
+  const savedMatch = offloadedSingleOut.match(/Full output saved to: ([^\n]+)/);
+  assert.ok(savedMatch?.[1]);
+  const rawSaved = await readFile(savedMatch[1], 'utf8');
+  assert.equal(rawSaved.includes(SINGLE_TOOL_CALL_HINT), false);
 });

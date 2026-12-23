@@ -16,6 +16,10 @@ import type {
 } from '../contract/consumer.ts';
 import type { RunJsConsumerOptions } from './type/consumer.ts';
 
+/** 当单次正常结束的 `run_js` 仅触发 1 次工具调用时追加在结果末尾的轻量调度提示。 */
+export const SINGLE_TOOL_CALL_HINT =
+  '<hint>Only 1 tool was called in this `run_js`. Batch independent calls or sequential steps that do not need your judgment in between into one script; use a single-tool turn only when you must inspect this output before deciding the next step.</hint>';
+
 /**
  * `run_js` 代码执行消费者：持有 QuickJS WASM 沙箱运行器生命周期，
  * 专门消费模型产出的 `run_js` 工具调用并在隔离沙箱中执行脚本；
@@ -109,13 +113,36 @@ export class RunJsConsumer implements StreamConsumer {
 
     const ok = res.exitCode === 0;
     return {
-      output: `Exit code: ${res.exitCode}\n\n${materialized.text}`,
+      output: formatRunJsOutput(res.exitCode, materialized.text, res.innerCalls),
       ok,
       ...(ok ? {} : { error: `JavaScript exited with code ${res.exitCode}` }),
       durationMs: res.durationMs,
       innerCalls: res.innerCalls,
     };
   }
+}
+
+/** 统计单次 `run_js` 脚本内部累计调用宿主与领域工具的总次数。 */
+function countInnerToolCalls(innerCalls: Record<string, number>): number {
+  let total = 0;
+  for (const count of Object.values(innerCalls)) {
+    total += count;
+  }
+  return total;
+}
+
+/** 组装返回给模型的 `run_js` 文本输出：仅在成功退出且恰调用 1 次工具时于末尾附带轻量合并提示。 */
+function formatRunJsOutput(
+  exitCode: number,
+  body: string,
+  innerCalls: Record<string, number>
+): string {
+  const base = `Exit code: ${exitCode}\n\n${body}`;
+  if (exitCode !== 0 || countInnerToolCalls(innerCalls) !== 1) {
+    return base;
+  }
+  const suffix = body.length > 0 ? `\n\n${SINGLE_TOOL_CALL_HINT}` : SINGLE_TOOL_CALL_HINT;
+  return `${base}${suffix}`;
 }
 
 /** 消费层局部入参校验 Schema，避免反向依赖原材料层 context/。 */
