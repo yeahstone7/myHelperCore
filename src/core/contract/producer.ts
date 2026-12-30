@@ -34,6 +34,8 @@ export interface CompactionConfig {
   reserveTokens?: number;
   /** 是否启用基于 `toolTrace` 负向/正向突变 Pair 的在线局部压缩，默认跟随 `enabled`（即开启自动压缩时为 true）。 */
   pairCompaction?: boolean;
+  /** 全量压缩时独立保留的纯 Tip 经验块 Token 上限，默认 10000（超出时先蒸馏去重再兜底截断）。 */
+  maxTipsTokens?: number;
 }
 
 /** 单次上下文压缩请求的入参选项。 */
@@ -62,6 +64,10 @@ export interface CompactionResult {
   summaryId?: string;
   /** 压缩生成的结构化交接摘要正文。 */
   summary?: string;
+  /** 可选：全量压缩时独立保留的 Tip 经验块唯一标识（如 `context:tips`）。 */
+  tipsId?: string;
+  /** 可选：全量压缩时独立抽取并保留的纯 Tip 经验正文。 */
+  tips?: string;
   /** 本次被折叠移除的旧时间线 Snippet 数量。 */
   removedCount: number;
   /** 压缩触发前观测到的输入 Token 数。 */

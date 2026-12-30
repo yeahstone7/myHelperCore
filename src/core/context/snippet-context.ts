@@ -217,14 +217,15 @@ export class SnippetContext implements AgentContext {
 
   /**
    * 处理 context.compacted 事件：
-   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` 交接块，
-   * 完整保留系统指令与所有活跃扩展 BlockSnippet（如规则/记忆等通用语义块）。
+   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` / `<pair_tip>` 交接块，
+   * 若全量压缩附带独立提纯的 `tips`，则紧随 `<summary>` 后写入 `<tips>` 经验块，
+   * 同时完整保留系统指令、所有活跃扩展 BlockSnippet 及受保护的未闭合尾部轮次。
    */
   private onContextCompacted(event: ContextCompactedEvent): void {
     // 压缩折叠旧轮次前，先将对应轮次的 toolTrace 独立归档保存，避免随 TurnSnippet 一并丢失
     this.trace.archiveCompacted(event);
 
-    const { summaryId, summary, reason, strategy, removedSnippetIds } = event.payload;
+    const { summaryId, summary, tipsId, tips, reason, strategy, removedSnippetIds } = event.payload;
     const removedSet = new Set(removedSnippetIds);
     const isPair = reason === 'pair';
     const pairSteps = isPair ? extractPairStepRange(summaryId) : undefined;
@@ -243,15 +244,35 @@ export class SnippetContext implements AgentContext {
       source: event.source,
     };
 
+    const resolvedTipsId = tipsId ?? DEFAULT_TIPS_SNIPPET_ID;
+    const trimmedTips = !isPair && tips ? tips.trim() : '';
+    const tipsSnippet: BlockSnippet | undefined = trimmedTips
+      ? {
+          id: resolvedTipsId,
+          kind: 'block',
+          slot: 'timeline',
+          tag: 'tips',
+          attrs: { reason, strategy },
+          content: `${TIPS_HANDOFF_HEADER}\n\n${trimmedTips}`,
+          createdAt: event.timestamp,
+          source: event.source,
+        }
+      : undefined;
+
     const previousEntries = [...this.snippets.entries()];
     this.snippets.clear();
 
-    // 在首个被折叠片段的原位置写入新摘要块，确保其余保留片段（如活跃扩展块）维持原有顺序
+    // 在首个被折叠片段的原位置写入新摘要块（及紧随其后的独立 tips 块），其余保留片段维持原有顺序
     let inserted = false;
     for (const [id, snippet] of previousEntries) {
-      if (removedSet.has(id) || id === summaryId) {
+      if (
+        removedSet.has(id) ||
+        id === summaryId ||
+        (tipsSnippet !== undefined && id === tipsSnippet.id)
+      ) {
         if (!inserted) {
           this.snippets.set(summaryId, summarySnippet);
+          if (tipsSnippet) this.snippets.set(tipsSnippet.id, tipsSnippet);
           inserted = true;
         }
         continue;
@@ -261,6 +282,7 @@ export class SnippetContext implements AgentContext {
 
     if (!inserted) {
       this.snippets.set(summaryId, summarySnippet);
+      if (tipsSnippet) this.snippets.set(tipsSnippet.id, tipsSnippet);
     }
     for (const id of removedSet) {
       this.pendingAfterTurn.delete(id);
@@ -285,11 +307,16 @@ export class SnippetContext implements AgentContext {
   }
 }
 
+const DEFAULT_TIPS_SNIPPET_ID = 'context:tips';
+
 const COMPACTION_HANDOFF_HEADER =
   'Earlier conversation history was compacted into the checkpoint summary below. Continue seamlessly from this state without repeating already completed work.';
 
 const PAIR_COMPACTION_HANDOFF_HEADER =
   'A resolved error-fix loop was compacted into the concise tip below. Follow the tip to avoid repeating the mistake and keep the persisted workspace changes in mind.';
+
+const TIPS_HANDOFF_HEADER =
+  'Distilled reusable tips preserved from earlier resolved error-fix loops. Follow these rules strictly to avoid repeating past mistakes.';
 
 /** 从 `context:pair:<start>-<end>` 形式的摘要块 ID 中提取步数区间标签。 */
 function extractPairStepRange(summaryId: string): string | undefined {

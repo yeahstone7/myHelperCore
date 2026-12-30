@@ -5,7 +5,16 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { LanguageModel } from 'ai';
 import { runAgent } from '../src/core/agent.ts';
-import { detectClosedToolTracePairs } from '../src/core/context/tool-trace.ts';
+import {
+  detectClosedToolTracePairs,
+  detectOpenToolTraceNegative,
+} from '../src/core/context/tool-trace.ts';
+import {
+  DEFAULT_MAX_TIPS_TOKENS,
+  estimateTokenCount,
+  extractPureTipFromPairContent,
+  trimTipsToTokenBudget,
+} from '../src/core/producer/compaction.ts';
 import type {
   ModelCallOptions,
   ModelContract,
@@ -235,10 +244,14 @@ test('runtime compacts only negative steps, provides read-only preceding/recover
     const promptJson = JSON.stringify(request.prompt);
     compactPrompts.push(promptJson);
     if (compactPrompts.length === 1) {
-      return makeGenerateResult('1. What failed: S1 logic issue\n2. Tip / Fix: S2 patch rule\n3. Persisted changes: None');
+      return makeGenerateResult(
+        '<tip>\nS2 patch rule: validate input before edit\n</tip>\n<workspace_changes>\nEdited src/demo.ts\n</workspace_changes>'
+      );
     }
     if (compactPrompts.length === 2) {
-      return makeGenerateResult('1. What failed: S4_EXACT_ERROR_CODE\n2. Tip / Fix: S5 recovery rule\n3. Persisted changes: None');
+      return makeGenerateResult(
+        '1. **What failed**: S4_EXACT_ERROR_CODE\n2. **Tip / Fix**: S5 recovery rule: escape shell vars\n3. **Persisted changes**: None'
+      );
     }
     return makeGenerateResult('GLOBAL_FULL_CHECKPOINT_SUMMARY');
   });
@@ -312,18 +325,30 @@ test('runtime compacts only negative steps, provides read-only preceding/recover
     );
     assert.equal(trace.closedPairs.length, 0);
 
-    // 5. 触发全局压缩：所有 <pair_tip> 必须原样穿透保留，严禁被全量摘要二次稀释或删除
+    // 5. 触发全局压缩：吸收旧 <pair_tip> 块（丢弃瞬时 workspace_changes/Persisted changes），将纯 Tip 独立抽入 context:tips，并注入 <trajectory_map>
     const globalCompact = await session.compact?.();
     assert.equal(globalCompact?.compacted, true);
+    assert.equal(globalCompact?.tipsId, 'context:tips');
+    assert.equal(compactPrompts.length, 3);
+    assert.match(compactPrompts[2]!, /<trajectory_map>/);
+    assert.match(compactPrompts[2]!, /explore \(ok\)/);
+    assert.match(compactPrompts[2]!, /pair_tip \(already compacted\)/);
     assert.deepEqual(
       session.context.getSnippets().map((s) => s.id),
-      ['instruction:base', 'context:summary', 'context:pair:2-2', 'context:pair:4-4']
+      ['instruction:base', 'context:summary', 'context:tips']
     );
+    const tipsSnippet = session.context.getSnippets().find((s) => s.id === 'context:tips');
+    assert.ok(tipsSnippet?.kind === 'block' && tipsSnippet.tag === 'tips');
+    assert.match(tipsSnippet.content, /S2 patch rule: validate input before edit/);
+    assert.match(tipsSnippet.content, /S5 recovery rule: escape shell vars/);
+    assert.doesNotMatch(tipsSnippet.content, /Edited src\/demo\.ts/);
+    assert.doesNotMatch(tipsSnippet.content, /Persisted changes/);
+    assert.doesNotMatch(tipsSnippet.content, /S4_EXACT_ERROR_CODE/);
   } finally {
     await session.close();
   }
 
-  // 6. 验证 JSONL 恢复后全局 <summary> 与全部穿透存活的 <pair_tip> 以及 toolTrace 归档严格还原
+  // 6. 验证 JSONL 恢复后全局 <summary>、独立 <tips> 以及 toolTrace 归档严格还原
   const resumedFeature = await createSessionResumeFeature({ target: logger.filePath, cwd });
   const resumed = await createAgentSession({
     cwd,
@@ -333,8 +358,12 @@ test('runtime compacts only negative steps, provides read-only preceding/recover
   try {
     assert.deepEqual(
       resumed.context.getSnippets().map((s) => s.id),
-      ['instruction:base', 'context:summary', 'context:pair:2-2', 'context:pair:4-4']
+      ['instruction:base', 'context:summary', 'context:tips']
     );
+    const restoredTips = resumed.context.getSnippets().find((s) => s.id === 'context:tips');
+    assert.ok(restoredTips?.kind === 'block');
+    assert.match(restoredTips.content, /S2 patch rule/);
+    assert.match(restoredTips.content, /S5 recovery rule/);
     assert.equal(resumed.context.toolTrace.archives.length, 3);
     assert.equal(resumed.context.toolTrace.current.length, 0);
     assert.equal(resumed.context.toolTrace.all.length, 6);
@@ -464,4 +493,168 @@ test('pair compaction failure is isolated without crashing the main agent loop o
   assert.equal(result.finalText, 'survived pair compaction error');
   // 同一失败 Pair 仅尝试一次，后续 Step 2 不得死循环重试
   assert.equal(generateAttempts, 1);
+});
+
+test('pure tip extraction strips ephemeral workspace changes and enforces 10K token budget with distillation and fallback trim', async (t) => {
+  assert.equal(DEFAULT_MAX_TIPS_TOKENS, 10_000);
+
+  // 1. 解析新版 XML <tip> + <workspace_changes>（彻底剥离短寿命改动说明）
+  const xmlExtracted = extractPureTipFromPairContent(
+    'A resolved error-fix loop was compacted into the concise tip below.\n\n<tip>\nNever embed backticks in String.raw; use String.fromCharCode(96).\n</tip>\n<workspace_changes>\nCreated /app/scripts/release.ts\n</workspace_changes>'
+  );
+  assert.equal(xmlExtracted, 'Never embed backticks in String.raw; use String.fromCharCode(96).');
+
+  // 2. 兼容旧版 3 段式（剥离 What failed 与 Persisted changes）
+  const legacyExtracted = extractPureTipFromPairContent(
+    '1. **What failed**: ReferenceError hits\n2. **Tip / Fix**: Escape \\${VAR} inside run_js template literals.\n3. **Persisted changes**: None.'
+  );
+  assert.equal(legacyExtracted, 'Escape \\${VAR} inside run_js template literals.');
+
+  // 3. 确定性硬截断保底：超预算时优先保留最新条目且严格 <= maxTokens
+  const trimmed = trimTipsToTokenBudget(
+    [
+      'OLD_TIP_1 ' + 'a'.repeat(160),
+      'MID_TIP_2 ' + 'b'.repeat(160),
+      'NEWEST_TIP_3 keep me',
+    ],
+    20
+  );
+  assert.match(trimmed, /NEWEST_TIP_3 keep me/);
+  assert.doesNotMatch(trimmed, /OLD_TIP_1/);
+  assert.ok(estimateTokenCount(trimmed) <= 20);
+
+  // 4. 端到端验证超 maxTipsTokens 时触发高思考 Tip 蒸馏并将结果严格压入预算
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-tips-cap-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  let streamIdx = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    const idx = streamIdx++;
+    if (idx === 0) return makeRunJsTurn('c0', 'build', 'throw new Error("err-a")');
+    if (idx === 1) return makeRunJsTurn('c1', 'build', 'return "ok-a"');
+    if (idx === 2) return makeRunJsTurn('c2', 'build', 'throw new Error("err-b")');
+    if (idx === 3) return makeRunJsTurn('c3', 'build', 'return "ok-b"');
+    return makeTextTurn('done');
+  });
+
+  let distillCalled = false;
+  let genCount = 0;
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    genCount++;
+    const promptJson = JSON.stringify(request.prompt);
+    if (genCount === 1) {
+      return makeGenerateResult(`<tip>\nRule A: ${'avoid-a '.repeat(25)}\n</tip>`);
+    }
+    if (genCount === 2) {
+      return makeGenerateResult(`<tip>\nRule B: ${'avoid-b '.repeat(25)}\n</tip>`);
+    }
+    if (promptJson.includes('<accumulated_tips>')) {
+      distillCalled = true;
+      return makeGenerateResult('- Merged Rule A+B: avoid both A and B cleanly.');
+    }
+    return makeGenerateResult('GLOBAL_SUMMARY_WITH_DISTILLED_TIPS');
+  });
+
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 8,
+    compaction: { enabled: true, contextWindow: 100_000, reserveTokens: 10_000, maxTipsTokens: 30 },
+  });
+  try {
+    await session.send({ prompt: 'accumulate tips past cap' });
+    const compactRes = await session.compact?.();
+    assert.equal(compactRes?.compacted, true);
+    assert.equal(distillCalled, true);
+    assert.equal(compactRes?.tips, '- Merged Rule A+B: avoid both A and B cleanly.');
+    assert.ok(estimateTokenCount(compactRes?.tips ?? '') <= 30);
+  } finally {
+    await session.close();
+  }
+});
+
+test('full compaction protects unclosed trailing error/fix tail verbatim and lets pair compaction close it afterward', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-open-tail-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  // 先验证纯函数 detectOpenToolTraceNegative
+  assert.deepEqual(
+    detectOpenToolTraceNegative([
+      entry(0, 'explore', true),
+      entry(1, 'build', false, 'fail'),
+      entry(2, 'fix', true),
+    ]),
+    { startStep: 1, negativeTrigger: 'error', lastNegativeStep: 2 }
+  );
+  assert.equal(
+    detectOpenToolTraceNegative([
+      entry(0, 'explore', true),
+      entry(1, 'build', false, 'fail'),
+      entry(2, 'build', true),
+    ]),
+    undefined
+  );
+
+  // 端到端场景：
+  // Step 0: explore (ok)
+  // Step 1: build (ok)
+  // Step 2: build (error -> 未闭合排错起点，同时返回 850 inputTokens 触发全量压缩阈值 800!)
+  //   -> 全量压缩必须只折叠 message:1 + turn:0 + turn:1，原样保留 turn:2 排错现场！
+  // Step 3: build (ok -> 恢复正常，闭合 Pair [2..2]，触发 Pair 局部压缩替换 turn:2！)
+  // Step 4: 收敛文本
+  let streamIdx = 0;
+  let step3PromptText = '';
+  let step4PromptText = '';
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    const idx = streamIdx++;
+    const body = JSON.stringify(request.prompt);
+    if (idx === 0) return makeRunJsTurn('c0', 'explore', 'return "EXPLORE_S0"', 100);
+    if (idx === 1) return makeRunJsTurn('c1', 'build', 'return "BUILD_S1"', 200);
+    if (idx === 2) return makeRunJsTurn('c2', 'build', 'throw new Error("OPEN_TAIL_ERR_S2")', 850);
+    if (idx === 3) {
+      step3PromptText = body;
+      return makeRunJsTurn('c3', 'build', 'return "RECOVERED_S3"', 200);
+    }
+    step4PromptText = body;
+    return makeTextTurn('finished cleanly after tail protection', 180);
+  });
+
+  const compactPrompts: string[] = [];
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    compactPrompts.push(JSON.stringify(request.prompt));
+    if (compactPrompts.length === 1) {
+      return makeGenerateResult('SUMMARY_UP_TO_S1');
+    }
+    return makeGenerateResult('<tip>\nAvoid OPEN_TAIL_ERR_S2 by guarding input.\n</tip>');
+  });
+
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 8,
+    compaction: { enabled: true, contextWindow: 1000, reserveTokens: 200 },
+  });
+  try {
+    const res = await session.send({ prompt: 'test open negative tail protection' });
+    assert.equal(res.finalText, 'finished cleanly after tail protection');
+
+    // 1. 第 1 次 doGenerate 是全量压缩：携带 <trajectory_map> 并声明 step 2 原样保留
+    assert.equal(compactPrompts.length, 2);
+    assert.match(compactPrompts[0]!, /<trajectory_map>/);
+    assert.match(compactPrompts[0]!, /UNCLOSED tail/);
+    assert.match(compactPrompts[0]!, /Summarize ONLY work prior to step 2/);
+
+    // 2. Step 3 推理时，主模型同时看到 <summary>(SUMMARY_UP_TO_S1) 与原样保留的 turn:2 报错现场！
+    assert.match(step3PromptText, /SUMMARY_UP_TO_S1/);
+    assert.match(step3PromptText, /OPEN_TAIL_ERR_S2/);
+    assert.doesNotMatch(step3PromptText, /EXPLORE_S0/);
+
+    // 3. Step 3 恢复正常后，turn:2 闭合为 Pair [2..2] 并被局部压缩成 <pair_tip>
+    assert.match(step4PromptText, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"2-2\\">/);
+    assert.match(step4PromptText, /Avoid OPEN_TAIL_ERR_S2/);
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      ['instruction:base', 'context:summary', 'context:pair:2-2', 'turn:3', 'turn:4']
+    );
+  } finally {
+    await session.close();
+  }
 });

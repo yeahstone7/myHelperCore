@@ -102,6 +102,10 @@ export interface ContextCompactedEvent extends BaseAgentEvent {
     usage?: LanguageModelUsage;
     /** 可选：调用方指定的重点保留方向。 */
     focus?: string;
+    /** 可选：全量压缩时独立留存的纯避坑经验块唯一标识（通常为 `context:tips`）。 */
+    tipsId?: string;
+    /** 可选：全量压缩时从历次 Pair 压缩中抽取并保留的纯避坑经验正文（受 10K token 上限保护）。 */
+    tips?: string;
   };
 }
 

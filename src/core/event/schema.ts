@@ -154,6 +154,8 @@ export const contextCompactedEventSchema = z.object({
     beforeInputTokens: z.number().nonnegative(),
     usage: z.object({}).passthrough().optional(),
     focus: z.string().optional(),
+    tipsId: z.string().min(1).optional(),
+    tips: z.string().min(1).optional(),
   }),
 });
 

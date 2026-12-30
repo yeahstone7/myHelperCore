@@ -104,6 +104,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ...(compactProviderOptions !== undefined ? { providerOptions: compactProviderOptions } : {}),
       pairModel: pairModelExec.languageModel,
       ...(pairProviderOptions !== undefined ? { pairProviderOptions } : {}),
+      ...(options.compaction?.maxTipsTokens !== undefined
+        ? { maxTipsTokens: options.compaction.maxTipsTokens }
+        : {}),
     });
   const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
   const defaultReserve = Math.min(

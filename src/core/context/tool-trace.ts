@@ -3,6 +3,7 @@ import type {
   ToolCompletedEvent,
   ToolTraceArchive,
   ToolTraceEntry,
+  ToolTraceOpenNegative,
   ToolTracePair,
   ToolTraceSnapshot,
 } from '../contract/index.ts';
@@ -121,9 +122,15 @@ export class ToolTrace {
       ...archives.flatMap((archive) => archive.entries),
       ...current,
     ];
-    const closedPairs = detectClosedToolTracePairs(this.currentEntries);
+    const { closedPairs, openNegative } = scanToolTraceIntervals(this.currentEntries);
 
-    return { current, archives, all, closedPairs };
+    return {
+      current,
+      archives,
+      all,
+      closedPairs,
+      ...(openNegative ? { openNegative } : {}),
+    };
   }
 }
 
@@ -135,7 +142,22 @@ export class ToolTrace {
  * - 右边界规则：异常态回到正常态时闭合，移除区间为 `[startStep, lastNegativeStep]`（不含正向恢复步 `positiveStep`）。
  */
 export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): ToolTracePair[] {
-  const pairs: ToolTracePair[] = [];
+  return scanToolTraceIntervals(entries).closedPairs;
+}
+
+/** 检测有序工具调用轨迹尾部是否存在尚未恢复正常态的未闭合负向排错区间（供全量压缩保护排错现场）。 */
+export function detectOpenToolTraceNegative(
+  entries: readonly ToolTraceEntry[]
+): ToolTraceOpenNegative | undefined {
+  return scanToolTraceIntervals(entries).openNegative;
+}
+
+/** 单次线性扫描轨迹，同时提取所有已闭合突变 Pair 与尾部尚未闭合的负向排错区间。 */
+function scanToolTraceIntervals(entries: readonly ToolTraceEntry[]): {
+  closedPairs: ToolTracePair[];
+  openNegative?: ToolTraceOpenNegative;
+} {
+  const closedPairs: ToolTracePair[] = [];
   let lastPositiveEntry: ToolTraceEntry | null = null;
   let openNegative: {
     startStep: number;
@@ -174,7 +196,7 @@ export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): 
       const pairEntries = entries
         .filter((item) => item.step >= startStep && item.step <= endStep)
         .map((item) => ({ ...item }));
-      pairs.push({
+      closedPairs.push({
         startStep,
         endStep,
         negativeStep: openNegative.negativeStep,
@@ -191,7 +213,18 @@ export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): 
     lastPositiveEntry = entry;
   }
 
-  return pairs;
+  return {
+    closedPairs,
+    ...(openNegative
+      ? {
+          openNegative: {
+            startStep: openNegative.startStep,
+            negativeTrigger: openNegative.negativeTrigger,
+            lastNegativeStep: openNegative.lastNegativeStep,
+          },
+        }
+      : {}),
+  };
 }
 
 /** 判断轨迹条目是否属于异常态（工具报错或模型自评为 fix）。 */
