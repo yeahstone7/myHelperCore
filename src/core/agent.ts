@@ -107,9 +107,6 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ...(options.compaction?.maxTipsTokens !== undefined
         ? { maxTipsTokens: options.compaction.maxTipsTokens }
         : {}),
-      ...(options.compaction?.maxExploreTokens !== undefined
-        ? { maxExploreTokens: options.compaction.maxExploreTokens }
-        : {}),
       ...(options.compaction?.maxSummaryTokens !== undefined
         ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
         : {}),
@@ -124,20 +121,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     ...(options.compaction?.pairCompaction !== undefined
       ? { pairCompaction: options.compaction.pairCompaction }
       : {}),
-    ...(options.compaction?.exploreCompaction !== undefined
-      ? { exploreCompaction: options.compaction.exploreCompaction }
-      : {}),
-    ...(options.compaction?.exploreTransitionTokens !== undefined
-      ? { exploreTransitionTokens: options.compaction.exploreTransitionTokens }
-      : {}),
-    ...(options.compaction?.exploreMaxTokens !== undefined
-      ? { exploreMaxTokens: options.compaction.exploreMaxTokens }
-      : {}),
     ...(options.compaction?.maxTipsTokens !== undefined
       ? { maxTipsTokens: options.compaction.maxTipsTokens }
-      : {}),
-    ...(options.compaction?.maxExploreTokens !== undefined
-      ? { maxExploreTokens: options.compaction.maxExploreTokens }
       : {}),
     ...(options.compaction?.maxSummaryTokens !== undefined
       ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
@@ -162,7 +147,6 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       baseInstructions: freshBaseInstructions,
       compactor,
       compaction,
-      preserveReasoning: modelExec.preserveReasoning,
       ...(hydrated ? { initialStats: hydrated.initialStats } : {}),
       onClose: () => {
         cleanupFeatures();

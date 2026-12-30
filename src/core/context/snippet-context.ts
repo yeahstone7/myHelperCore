@@ -217,7 +217,7 @@ export class SnippetContext implements AgentContext {
 
   /**
    * 处理 context.compacted 事件：
-   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` / `<pair_tip>` / `<explore_summary>` 块；
+   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入摘要或 Pair 提示，兼容旧日志中的探索摘要。
    * 若全量压缩附带独立留存的 `tips`，则紧随 `<summary>` 后写入 `<tips>` 经验块，
    * 同时完整保留系统指令、所有活跃扩展 BlockSnippet 及受保护的未闭合尾部轮次。
    */
@@ -228,19 +228,19 @@ export class SnippetContext implements AgentContext {
     const { summaryId, summary, tipsId, tips, reason, strategy, removedSnippetIds } = event.payload;
     const removedSet = new Set(removedSnippetIds);
     const isPair = reason === 'pair';
-    const isExplore = reason === 'explore';
-    const isLocal = isPair || isExplore;
+    const isLegacyExplore = reason === 'explore';
+    const isLocal = isPair || isLegacyExplore;
     const localSteps = isPair
       ? extractRangeFromId(summaryId, 'context:pair:')
-      : isExplore
+      : isLegacyExplore
         ? extractRangeFromId(summaryId, 'context:explore:')
         : undefined;
     const summaryHeader = isPair
       ? PAIR_COMPACTION_HANDOFF_HEADER
-      : isExplore
-        ? EXPLORE_COMPACTION_HANDOFF_HEADER
+      : isLegacyExplore
+        ? LEGACY_EXPLORE_HANDOFF_HEADER
         : COMPACTION_HANDOFF_HEADER;
-    const summaryTag = isPair ? 'pair_tip' : isExplore ? 'explore_summary' : 'summary';
+    const summaryTag = isPair ? 'pair_tip' : isLegacyExplore ? 'explore_summary' : 'summary';
 
     const summarySnippet: BlockSnippet = {
       id: summaryId,
@@ -331,7 +331,7 @@ const COMPACTION_HANDOFF_HEADER =
 const PAIR_COMPACTION_HANDOFF_HEADER =
   'A resolved error-fix loop was compacted into the concise tip below. Follow the tip to avoid repeating the mistake and keep the persisted workspace changes in mind.';
 
-const EXPLORE_COMPACTION_HANDOFF_HEADER =
+const LEGACY_EXPLORE_HANDOFF_HEADER =
   'An exploration phase was compacted into the timeline-indexed codebase and environment map below. Newer step ranges and subsequent build edits supersede earlier findings if they conflict.';
 
 const TIPS_HANDOFF_HEADER =

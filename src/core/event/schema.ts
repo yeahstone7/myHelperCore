@@ -20,7 +20,7 @@ export const eventSourceTagSchema = z.enum([
 export const snippetSlotSchema = z.enum(['instruction', 'timeline']);
 
 /** 上下文压缩触发原因校验 Schema。 */
-export const compactionReasonSchema = z.enum(['threshold', 'manual', 'pair', 'explore']);
+export const compactionReasonSchema = z.enum(['threshold', 'manual', 'pair']);
 
 /** 上下文压缩策略校验 Schema。 */
 export const compactionStrategySchema = z.enum(['fork', 'standalone']);
@@ -148,7 +148,8 @@ export const contextCompactedEventSchema = z.object({
   payload: z.object({
     summaryId: z.string().min(1),
     summary: z.string().min(1),
-    reason: compactionReasonSchema,
+    // 回放旧日志时仍需识别已落盘的探索摘要。
+    reason: compactionReasonSchema.or(z.literal('explore')),
     strategy: compactionStrategySchema,
     removedSnippetIds: z.array(z.string().min(1)),
     beforeInputTokens: z.number().nonnegative(),

@@ -9,7 +9,6 @@ import type {
   EventBus,
   ModelProviderOptions,
   ToolTraceEntry,
-  ToolTraceExploreRun,
   ToolTracePair,
   ToolTraceSnapshot,
 } from '../contract/index.ts';
@@ -28,13 +27,11 @@ export const DEFAULT_SUMMARY_SNIPPET_ID = 'context:summary';
 export const DEFAULT_TIPS_SNIPPET_ID = 'context:tips';
 /** 突变 Pair 局部压缩生成的原位 Tip 块 ID 前缀（格式 `context:pair:<start>-<end>`）。 */
 export const PAIR_SUMMARY_SNIPPET_PREFIX = 'context:pair:';
-/** Explore 局部压缩生成的原位时间线探索块 ID 前缀（格式 `context:explore:<start>-<end>`）。 */
-export const EXPLORE_SUMMARY_SNIPPET_PREFIX = 'context:explore:';
+/** 用于全量压缩时识别旧会话回放的探索摘要。 */
+const LEGACY_EXPLORE_PREFIX = 'context:explore:';
 
 /** 全量压缩独立保留的纯 Tip 经验块默认 Token 上限（10K tokens）。 */
 export const DEFAULT_MAX_TIPS_TOKENS = 10_000;
-/** Explore 局部压缩产出的时间线事实块默认 Token 上限（10K tokens）。 */
-export const DEFAULT_MAX_EXPLORE_TOKENS = 10_000;
 /** 全量压缩主线交接摘要（`context:summary`）的默认 Token 上限（20K tokens）。 */
 export const DEFAULT_MAX_SUMMARY_TOKENS = 20_000;
 
@@ -49,8 +46,7 @@ const MAX_TOOL_RESULT_CHARS = 12_000;
  * - 全量压缩：主摘要 `context:summary`（≤20K，聚焦用户输入/需求/背景/强烈反馈、`build` 主线上下文与综合核验后的时间线探索事实）
  *   + 独立 `context:tips`（≤10K，纯避坑经验无损穿透不二次压缩），
  *   优先走 Cache-Safe Fork 复用热前缀，显式告知模型哪些内容已独立保留不得重复，并保护尾部未闭合排错现场；
- * - Pair 局部压缩使用高思考模型（`pairModel` / `high`），提炼结构化 `<tip>` 与可选 `<workspace_changes>`；
- * - Explore 局部压缩使用高思考模型，将重度连续 `explore(ok)` 浓缩为带 `[steps A..B]` 时间线索引的事实地图（≤10K）。
+ * - Pair 局部压缩使用高思考模型（`pairModel` / `high`），提炼结构化 `<tip>` 与可选 `<workspace_changes>`。
  */
 export class AiSdkCompactionProducer implements CompactionProducer {
   private readonly model: LanguageModel;
@@ -61,7 +57,6 @@ export class AiSdkCompactionProducer implements CompactionProducer {
   private readonly summaryId: string;
   private readonly tipsId: string;
   private readonly maxTipsTokens: number;
-  private readonly maxExploreTokens: number;
   private readonly maxSummaryTokens: number;
   private readonly maxFallbackChars: number;
 
@@ -75,14 +70,13 @@ export class AiSdkCompactionProducer implements CompactionProducer {
     this.summaryId = options.summaryId ?? DEFAULT_SUMMARY_SNIPPET_ID;
     this.tipsId = options.tipsId ?? DEFAULT_TIPS_SNIPPET_ID;
     this.maxTipsTokens = options.maxTipsTokens ?? DEFAULT_MAX_TIPS_TOKENS;
-    this.maxExploreTokens = options.maxExploreTokens ?? DEFAULT_MAX_EXPLORE_TOKENS;
     this.maxSummaryTokens = options.maxSummaryTokens ?? DEFAULT_MAX_SUMMARY_TOKENS;
     this.maxFallbackChars = options.maxFallbackChars ?? DEFAULT_MAX_FALLBACK_CHARS;
   }
 
   /**
-   * 公开主入口：分发执行 Pair 局部压缩、Explore 局部压缩或全量压缩，完成后发射 `context.compacted` 领域事件。
-   * 主流程：dispatch(pair | explore | full) -> collectScope -> consolidateTips -> generateSummary -> emit(context.compacted)。
+   * 公开主入口：分发执行 Pair 局部压缩或全量压缩，完成后发射 `context.compacted` 领域事件。
+   * 主流程：dispatch(pair | full) -> collectScope -> consolidateTips -> generateSummary -> emit(context.compacted)。
    */
   async compact(
     context: AgentContext,
@@ -92,12 +86,20 @@ export class AiSdkCompactionProducer implements CompactionProducer {
     if (options.reason === 'pair') {
       return this.compactPair(context, eventBus, options);
     }
-    if (options.reason === 'explore') {
-      return this.compactExplore(context, eventBus, options);
-    }
 
     const reason = options.reason ?? 'manual';
     const beforeInputTokens = options.beforeInputTokens ?? 0;
+
+    // 旧版 JS 调用方可能仍请求已移除的局部压缩，避免误将其当作全量压缩。
+    if (reason !== 'manual' && reason !== 'threshold') {
+      return {
+        compacted: false,
+        removedCount: 0,
+        beforeInputTokens,
+        skippedReason: 'unsupported_reason',
+      };
+    }
+
     const allSnippets = context.getSnippets();
     const trace = context.getToolTrace();
     const scope = collectFullCompactionScope(allSnippets, trace, this.summaryId, this.tipsId);
@@ -109,7 +111,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
         s.kind === 'turn' ||
         (s.kind === 'block' &&
           (s.id.startsWith(PAIR_SUMMARY_SNIPPET_PREFIX) ||
-            s.id.startsWith(EXPLORE_SUMMARY_SNIPPET_PREFIX)))
+            s.id.startsWith(LEGACY_EXPLORE_PREFIX)))
     );
     if (!hasNewDialogue) {
       return {
@@ -120,7 +122,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       };
     }
 
-    // 1. 独立抽取并保鲜纯 Tip 经验块（≤10K），绝不交给全量主摘要二次概括；Explore 局部压缩块纳入全量压缩综合核验与时间线整合
+    // 1. 独立抽取并保鲜纯 Tip 经验块（≤10K），绝不交给全量主摘要二次概括
     const consolidatedTips = await this.consolidateTips(scope.collapsible, options.signal);
 
     // 2. 收集已独立保鲜的 Tip 区间清单与 toolTrace 轨迹地图，明确告知全量压缩模型哪些内容不用重复、探索结论保留时间线索引
@@ -257,109 +259,6 @@ export class AiSdkCompactionProducer implements CompactionProducer {
         summaryId,
         summary,
         reason: 'pair',
-        strategy: 'standalone',
-        removedSnippetIds,
-        beforeInputTokens,
-        ...(result.usage ? { usage: result.usage } : {}),
-      },
-    });
-
-    return {
-      compacted: true,
-      strategy: 'standalone',
-      summaryId,
-      summary,
-      removedCount: removedSnippetIds.length,
-      beforeInputTokens,
-      ...(result.usage ? { usage: result.usage } : {}),
-    };
-  }
-
-  /**
-   * 重度 Explore 局部在线压缩：仅对连续纯成功 `explore(ok)` 区间 `[startStep, endStep]` 使用 `pairModel`（high）
-   * 提炼带 `[steps A..B]` 时间线索引的精确代码/环境事实地图（受 `maxExploreTokens` 10K 上限约束），并保留出口步作只读参考。
-   */
-  private async compactExplore(
-    context: AgentContext,
-    eventBus: EventBus,
-    options: CompactOptions
-  ): Promise<CompactionResult> {
-    const beforeInputTokens = options.beforeInputTokens ?? 0;
-    const exploreRun = options.exploreRun;
-    if (!exploreRun) {
-      return {
-        compacted: false,
-        removedCount: 0,
-        beforeInputTokens,
-        skippedReason: 'missing_explore_run',
-      };
-    }
-
-    const allSnippets = context.getSnippets();
-    const exploreSnippets = collectStepRangeSnippets(
-      allSnippets,
-      exploreRun.startStep,
-      exploreRun.endStep
-    );
-    if (exploreSnippets.length === 0) {
-      return {
-        compacted: false,
-        removedCount: 0,
-        beforeInputTokens,
-        skippedReason: 'nothing_to_compact',
-      };
-    }
-
-    options.signal?.throwIfAborted();
-    const followingSnippet =
-      exploreRun.nextStep !== undefined
-        ? findTurnSnippet(allSnippets, exploreRun.nextStep)
-        : undefined;
-    const transcript = serializeSnippetsForFallback(exploreSnippets, this.maxFallbackChars);
-    const followingTranscript = followingSnippet
-      ? serializeSnippetsForFallback(
-          [followingSnippet],
-          MAX_ASSISTANT_PART_CHARS + MAX_TOOL_RESULT_CHARS
-        )
-      : undefined;
-
-    const result = await generateText({
-      model: this.pairModel,
-      system: EXPLORE_COMPACT_SYSTEM,
-      prompt: buildExploreCompactPrompt(
-        exploreRun,
-        transcript,
-        followingTranscript,
-        options.exploreTrigger ?? 'transition',
-        this.maxExploreTokens
-      ),
-      ...(this.pairProviderOptions ? { providerOptions: this.pairProviderOptions } : {}),
-      ...(options.signal ? { abortSignal: options.signal } : {}),
-    });
-
-    const rawSummary = result.text.trim();
-    if (!rawSummary) {
-      throw new Error('Explore compaction model returned an empty summary');
-    }
-
-    // 强制带上 `[steps A..B]` 时间线索引标题，让主模型与后续全量压缩一眼辨识探索发现的新旧时效
-    const timelineHeading = formatExploreTimelineHeading(exploreRun.startStep, exploreRun.endStep);
-    const indexedSummary = rawSummary.startsWith(timelineHeading)
-      ? rawSummary
-      : `${timelineHeading}\n${rawSummary}`;
-    const summary = truncateToTokenBudget(indexedSummary, this.maxExploreTokens);
-    const summaryId = `${EXPLORE_SUMMARY_SNIPPET_PREFIX}${exploreRun.startStep}-${exploreRun.endStep}`;
-    const removedSnippetIds = exploreSnippets.map((snippet) => snippet.id);
-
-    await eventBus.emit({
-      type: 'context.compacted',
-      source: 'producer',
-      ...(options.step !== undefined ? { step: options.step } : {}),
-      timestamp: Date.now(),
-      payload: {
-        summaryId,
-        summary,
-        reason: 'explore',
         strategy: 'standalone',
         removedSnippetIds,
         beforeInputTokens,
@@ -588,7 +487,7 @@ function collectFullCompactionScope(
         ((s.kind === 'turn' && s.step < openNegative.startStep) ||
           (s.kind === 'block' &&
             (s.id.startsWith(PAIR_SUMMARY_SNIPPET_PREFIX) ||
-              s.id.startsWith(EXPLORE_SUMMARY_SNIPPET_PREFIX))))
+              s.id.startsWith(LEGACY_EXPLORE_PREFIX))))
     );
     if (hasEarlierHistory) {
       protectedFromStep = openNegative.startStep;
@@ -617,7 +516,7 @@ function collectFullCompactionScope(
       (snippet.id === summaryId ||
         snippet.id === tipsId ||
         snippet.id.startsWith(PAIR_SUMMARY_SNIPPET_PREFIX) ||
-        snippet.id.startsWith(EXPLORE_SUMMARY_SNIPPET_PREFIX))
+        snippet.id.startsWith(LEGACY_EXPLORE_PREFIX))
     ) {
       collapsible.push(snippet);
     }
@@ -643,11 +542,6 @@ function findTurnSnippet(
   step: number
 ): ContextSnippet | undefined {
   return snippets.find((snippet) => snippet.kind === 'turn' && snippet.step === step);
-}
-
-/** 格式化 Explore 局部压缩块的时间线步数索引标题（如 `### [steps 0..4]` 或 `### [step 3]`）。 */
-function formatExploreTimelineHeading(startStep: number, endStep: number): string {
-  return startStep === endStep ? `### [step ${startStep}]` : `### [steps ${startStep}..${endStep}]`;
 }
 
 /** 收集待独立保鲜块的区间描述标签（供全量压缩提示词明确声明“哪些内容不得重复”）。 */
@@ -767,7 +661,6 @@ function stripHandoffHeader(content: string): string {
   const headerPrefixes = [
     'A resolved error-fix loop was compacted into the concise tip below.',
     'Distilled reusable tips preserved from earlier resolved error-fix loops.',
-    'An exploration phase was compacted into the timeline-indexed codebase and environment map below.',
   ];
   for (const prefix of headerPrefixes) {
     if (trimmed.startsWith(prefix)) {
@@ -821,7 +714,7 @@ function buildTrajectoryMap(
   for (const snippet of snippets) {
     if (snippet.kind !== 'block' || !collapsibleIds.has(snippet.id)) continue;
 
-    const exploreRange = parsePrefixedRange(snippet.id, EXPLORE_SUMMARY_SNIPPET_PREFIX);
+    const exploreRange = parsePrefixedRange(snippet.id, LEGACY_EXPLORE_PREFIX);
     if (exploreRange) {
       for (let s = exploreRange.start; s <= exploreRange.end; s++) {
         stepDescriptors.set(s, {
@@ -996,7 +889,7 @@ function buildForkCompactPrompt(options: {
     'PRIORITIZE these sections (omit any empty section):',
     '1. **User Input History, Requirements & Strong Signals**: All key user messages/requests in chronological order, explicit & implicit goals, user background/context, concrete communication preferences/style/personality signals strictly grounded in actual user text (NEVER fabricate), strong feedback, corrections, and hard red lines.',
     '2. **Build Progress, Technical Decisions & Workspace State**: Completed `build` milestones, architectural/implementation decisions, exact files created/modified/deleted, surviving disk changes, and verified test/command outcomes.',
-    '3. **Timeline-Indexed Exploration & Uncovered Context**: Reconcile earlier `<explore_summary>` blocks and any uncompacted turns against later `build` edits — drop superseded/obsolete details and index still-valid findings chronologically by step range (e.g. `[steps 0..4]`, `[steps 12..15]`) so freshness is obvious; include important `~/.myhelper/tool-outputs/...` paths and open questions not covered by `<tips>`.',
+    '3. **Timeline-Indexed Exploration & Uncovered Context**: Reconcile earlier exploration findings against later `build` edits — drop superseded/obsolete details and index still-valid findings chronologically by step range (e.g. `[steps 0..4]`, `[steps 12..15]`) so freshness is obvious; include important `~/.myhelper/tool-outputs/...` paths and open questions not covered by `<tips>`.',
     '4. **Next Steps**: Immediate pending actions required to finish the current task.',
     '',
     'Preserve exact identifiers, file paths, line numbers, and still-valid facts from any prior summary. Output ONLY the summary.'
@@ -1020,7 +913,7 @@ function buildStandaloneCompactPrompt(options: {
   maxSummaryTokens: number;
 }): string {
   const parts = [
-    `Produce a structured handoff summary strictly within ${options.maxSummaryTokens} tokens focusing on: (1) User Input History, Requirements, Background, Preferences/Style & Strong Feedback (strictly grounded in actual messages, never fabricated), (2) Build Progress, Technical Decisions & Workspace State, (3) Timeline-Indexed Exploration & Uncovered Context (reconcile earlier <explore_summary> blocks with later build edits, keeping still-valid findings indexed by [steps A..B]), and (4) Next Steps.`,
+    `Produce a structured handoff summary strictly within ${options.maxSummaryTokens} tokens focusing on: (1) User Input History, Requirements, Background, Preferences/Style & Strong Feedback (strictly grounded in actual messages, never fabricated), (2) Build Progress, Technical Decisions & Workspace State, (3) Timeline-Indexed Exploration & Uncovered Context (reconcile earlier findings with later build edits, keeping still-valid findings indexed by [steps A..B]), and (4) Next Steps.`,
   ];
 
   const doNotRepeat = buildDoNotRepeatLines(options);
@@ -1276,63 +1169,11 @@ function buildPairCompactPrompt(
   return sections.join('\n');
 }
 
-/** 构造重度 Explore 局部压缩的用户提示词：包含待压缩探索轮次与不删除的出口只读参考轮次。 */
-function buildExploreCompactPrompt(
-  run: ToolTraceExploreRun,
-  transcript: string,
-  followingTranscript: string | undefined,
-  trigger: 'overflow' | 'transition',
-  maxExploreTokens: number
-): string {
-  const triggerDesc =
-    trigger === 'overflow'
-      ? `contiguous explore run exceeded token cap (compacting steps ${run.startStep}..${run.endStep})`
-      : `contiguous explore run transitioned into ${run.nextTrigger ?? 'next phase'} at step ${run.nextStep}`;
-  const traceLines = run.entries.map(
-    (entry) => `- step ${entry.step} (${entry.toolName}, reason=${entry.reason ?? 'explore'}, ok)`
-  );
-  const heading = formatExploreTimelineHeading(run.startStep, run.endStep);
-
-  const sections = [
-    `Compress ONLY the exploration steps ${run.startStep}..${run.endStep} (${triggerDesc}) strictly within ${maxExploreTokens} tokens.`,
-    'If <following_turn_reference> is provided below, it REMAINS intact in context and is given read-only so you can prioritize the exact files, symbols, and constraints relevant to what the agent is doing next. Do NOT duplicate content from that kept turn.',
-    '',
-    `Start with the timeline heading \`${heading}\` and output ONLY these concise factual sections (omit any empty section, no preamble, preserve exact paths/symbols/line numbers):`,
-    '1. **Key Findings & Conclusions**: Verified architecture, root causes, and environment constraints discovered.',
-    '2. **Relevant Files, Symbols & Line Numbers**: Exact paths, function/class names, schemas, and line numbers needed for upcoming work.',
-    '3. **Ruled-Out Leads**: Files, hypotheses, or paths already checked and confirmed irrelevant (so the agent does not re-read them).',
-    '4. **Offloaded Output Paths**: Any important `~/.myhelper/tool-outputs/...` paths worth referencing later.',
-    '',
-    '<explore_tool_trace>',
-    ...traceLines,
-    '</explore_tool_trace>',
-    '',
-    `<explore_turns_to_compact steps="${run.startStep}..${run.endStep}">`,
-    transcript,
-    '</explore_turns_to_compact>',
-  ];
-
-  if (followingTranscript && run.nextStep !== undefined) {
-    const triggerAttr = run.nextTrigger ? ` trigger="${run.nextTrigger}"` : '';
-    sections.push(
-      '',
-      `<following_turn_reference step="${run.nextStep}"${triggerAttr} kept_in_context="true">`,
-      followingTranscript,
-      '</following_turn_reference>'
-    );
-  }
-
-  return sections.join('\n');
-}
-
 const STANDALONE_COMPACT_SYSTEM =
   'You are a precise coding-session compaction engine. Output ONLY a concise, factual handoff summary that focuses on user history/requirements/feedback, build milestones, exact file paths, and timeline-indexed exploration findings — NEVER repeat content explicitly marked as preserved elsewhere.';
 
 const PAIR_COMPACT_SYSTEM =
   'You are a surgical context-compaction engine for coding agents whose ONLY registered tool is `run_js`. Collapse a resolved error-fix loop into a minimal, reusable <tip> (and an optional <workspace_changes> tag ONLY when disk edits survived).';
-
-const EXPLORE_COMPACT_SYSTEM =
-  'You are a precise codebase-exploration compaction engine. Collapse verbose exploration turns into a compact, timeline-indexed map of conclusions, exact file paths, symbols, line numbers, and ruled-out leads so the agent can judge freshness and avoid re-reading unchanged files.';
 
 const TIPS_DISTILL_SYSTEM =
   'You are a strict engineering knowledge distiller. Deduplicate, merge overlapping pitfalls, and drop obsolete items while preserving every still-valid rule with exact paths, commands, and identifiers within the token budget.';

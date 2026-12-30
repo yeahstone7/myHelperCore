@@ -3,7 +3,6 @@ import type {
   ToolCompletedEvent,
   ToolTraceArchive,
   ToolTraceEntry,
-  ToolTraceExploreRun,
   ToolTraceOpenNegative,
   ToolTracePair,
   ToolTraceSnapshot,
@@ -124,7 +123,6 @@ export class ToolTrace {
       ...current,
     ];
     const { closedPairs, openNegative } = scanToolTraceIntervals(this.currentEntries);
-    const exploreRuns = detectToolTraceExploreRuns(this.currentEntries);
 
     return {
       current,
@@ -132,7 +130,6 @@ export class ToolTrace {
       all,
       closedPairs,
       ...(openNegative ? { openNegative } : {}),
-      exploreRuns,
     };
   }
 }
@@ -153,76 +150,6 @@ export function detectOpenToolTraceNegative(
   entries: readonly ToolTraceEntry[]
 ): ToolTraceOpenNegative | undefined {
   return scanToolTraceIntervals(entries).openNegative;
-}
-
-/**
- * 扫描有序工具调用轨迹中所有连续纯成功 `explore` 探索区间：
- * - 只有当步全部工具调用均为 `ok === true && reason === 'explore'` 时才归入探索区间；
- * - 遇到任意 `build`、`fix` 或 `error` 步时闭合当前探索区间，记录该出口步编号与类型（出口步保留不删）；
- * - 若轨迹尾部仍停留在连续探索中，则产出 `nextStep === undefined` 的开放尾部探索区间（供 64K 硬上限检查）。
- */
-export function detectToolTraceExploreRuns(
-  entries: readonly ToolTraceEntry[]
-): ToolTraceExploreRun[] {
-  const byStep = new Map<number, ToolTraceEntry[]>();
-  for (const entry of entries) {
-    const bucket = byStep.get(entry.step) ?? [];
-    bucket.push(entry);
-    byStep.set(entry.step, bucket);
-  }
-
-  const sortedSteps = [...byStep.keys()].sort((a, b) => a - b);
-  const runs: ToolTraceExploreRun[] = [];
-  let active: { startStep: number; endStep: number; steps: Set<number> } | null = null;
-
-  for (const step of sortedSteps) {
-    const stepEntries = byStep.get(step)!;
-    const stepClass = classifyStepForExploreRun(stepEntries);
-
-    if (stepClass === 'explore') {
-      if (active === null) {
-        active = { startStep: step, endStep: step, steps: new Set([step]) };
-      } else {
-        active.endStep = step;
-        active.steps.add(step);
-      }
-      continue;
-    }
-
-    if (active !== null && stepClass !== 'other') {
-      const activeSteps = active.steps;
-      runs.push({
-        startStep: active.startStep,
-        endStep: active.endStep,
-        nextStep: step,
-        nextTrigger: stepClass,
-        entries: entries.filter((item) => activeSteps.has(item.step)).map((item) => ({ ...item })),
-      });
-      active = null;
-    }
-  }
-
-  if (active !== null) {
-    const activeSteps = active.steps;
-    runs.push({
-      startStep: active.startStep,
-      endStep: active.endStep,
-      entries: entries.filter((item) => activeSteps.has(item.step)).map((item) => ({ ...item })),
-    });
-  }
-
-  return runs;
-}
-
-/** 按单轮内全部工具记录综合判定该步在 Explore 区间切分中的状态类别。 */
-function classifyStepForExploreRun(
-  stepEntries: readonly ToolTraceEntry[]
-): 'explore' | 'build' | 'fix' | 'error' | 'other' {
-  if (stepEntries.some((entry) => !entry.ok)) return 'error';
-  if (stepEntries.some((entry) => entry.reason === 'fix')) return 'fix';
-  if (stepEntries.every((entry) => entry.reason === 'explore')) return 'explore';
-  if (stepEntries.some((entry) => entry.reason === 'build')) return 'build';
-  return 'other';
 }
 
 /** 单次线性扫描轨迹，同时提取所有已闭合突变 Pair 与尾部尚未闭合的负向排错区间。 */

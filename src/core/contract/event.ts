@@ -5,8 +5,8 @@ import type { SnippetSlot } from './context.ts';
 /** 领域事件发射来源标签，用于追踪事件归属与审计。 */
 export type EventSourceTag = 'user' | 'producer' | 'consumer' | 'context' | 'feature' | 'system';
 
-/** 上下文压缩触发原因：达到高水位阈值自动触发、用户显式手动触发、突变 Pair 局部压缩，或重度 Explore 局部压缩。 */
-export type CompactionReason = 'threshold' | 'manual' | 'pair' | 'explore';
+/** 上下文压缩触发原因：达到高水位阈值自动触发、用户显式手动触发，或检测到负向/正向突变 Pair 触发局部压缩。 */
+export type CompactionReason = 'threshold' | 'manual' | 'pair';
 
 /** 上下文压缩实际执行的策略：复用热前缀的 Cache-Safe Fork，或超窗降级独立摘要。 */
 export type CompactionStrategy = 'fork' | 'standalone';
@@ -92,7 +92,8 @@ export interface ContextCompactedEvent extends BaseAgentEvent {
     summaryId: string;
     /** 压缩生成的结构化交接摘要正文（不含外层 XML 标签）。 */
     summary: string;
-    reason: CompactionReason;
+    /** 旧会话可能包含 explore 压缩记录，仅供回放。 */
+    reason: CompactionReason | 'explore';
     strategy: CompactionStrategy;
     /** 本次被折叠移除的旧时间线 Snippet ID 列表（供原材料层精确替换与日志回放）。 */
     removedSnippetIds: string[];
