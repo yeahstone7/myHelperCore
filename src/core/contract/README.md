@@ -96,7 +96,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | [index.ts](./index.ts) | 统一类型出口 | 聚合转发全部契约，供外部一次性 `import type` |
 | [event.ts](./event.ts) | `CoreAgentEvent`、`ExtensionEventMap`、`EventBus` | 事件源契约：7 个纯内核原子事件 + 开放式扩展校验注册表 |
-| [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet、槽位投影渲染与无副作用热前缀快照（`snapshotMaterial`） |
+| [context.ts](./context.ts) | `AgentContext`、`ContextSnippet`、`BlockSnippet`、`ToolTraceSnapshot`、`StepMaterial` | 原材料层契约：事件聚合为 Snippet 与独立 `toolTrace`、槽位投影渲染与无副作用热前缀快照（`snapshotMaterial`） |
 | [feature.ts](./feature.ts) | `AgentFeature` | 可插拔特性扩展契约：通过 `attach(bus)`、`getInitialEvents()` 与 `getTools(emitter)` 无侵入扩展 |
 | [model.ts](./model.ts) | `ModelContract`、`ModelExecutionConfig`、`ModelDescriptor` | 极简模型执行契约（外围供应商注册与目录发现收口于 `src/models/`） |
 | [producer.ts](./producer.ts) | `AgentProducer`、`CompactionProducer`、`CompactionConfig` | 生产层契约：驱动单次小循环（ReAct Loop）与独立上下文压缩生产器 |

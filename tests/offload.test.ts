@@ -117,6 +117,7 @@ test('RunJsConsumer offloads >10 KiB (including >50 KiB) outputs losslessly and 
     toolCallId: 'call-big',
     toolName: 'run_js',
     input: {
+      reason: 'explore',
       code: 'return Array.from({ length: 1500 }, (_, i) => `row-${i + 1}:${"z".repeat(32)}`).join("\\n")',
     },
   });
@@ -146,6 +147,7 @@ test('RunJsConsumer offloads >10 KiB (including >50 KiB) outputs losslessly and 
     toolCallId: 'call-read-slice',
     toolName: 'run_js',
     input: {
+      reason: 'build',
       code: `return await tools.read({ path: ${JSON.stringify(savedFilePath)}, offset: 750, limit: 3 })`,
     },
   });
@@ -177,7 +179,7 @@ test('RunJsConsumer appends SINGLE_TOOL_CALL_HINT only when a successful script 
       type: 'tool-call',
       toolCallId: `call-${step}`,
       toolName: 'run_js',
-      input: { code },
+      input: { reason: 'build', code },
     });
     await consumer.settleStep(step);
     const evt = bus.getHistory().find((e) => e.type === 'tool.completed' && e.step === step);

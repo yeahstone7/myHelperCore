@@ -127,7 +127,7 @@ test('built-in skills/test loads SKILL.md and executes bundled test.ts printing 
               type: 'tool-call',
               toolName: 'run_js',
               toolCallId: 'call-skill-test',
-              input: JSON.stringify({ code: runSkillCode }),
+              input: JSON.stringify({ reason: 'build', code: runSkillCode }),
             },
             {
               type: 'finish',

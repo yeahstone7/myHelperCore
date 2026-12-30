@@ -66,7 +66,7 @@ test('auto threshold compaction runs Cache-Safe Fork inside step barrier, preser
       step0ToolsJson = JSON.stringify(request.tools);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: activateCode }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'explore', code: activateCode }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },

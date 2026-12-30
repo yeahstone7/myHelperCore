@@ -52,7 +52,7 @@ test('run_js registers one tool and passes nested QuickJS results through the SD
     const parts: StreamPart[] = first
       ? [
           { type: 'stream-start', warnings: [] },
-          { type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: JSON.stringify({ code }) },
+          { type: 'tool-call', toolName: 'run_js', toolCallId: 'call-1', input: JSON.stringify({ reason: 'explore', code }) },
           {
             type: 'finish',
             finishReason: { unified: reason, raw: reason },
@@ -205,7 +205,7 @@ test('ConsoleStreamConsumer streams text to stdout and all process events to std
   t.after(() => rm(cwd, { recursive: true, force: true }));
 
   const code = 'return 42';
-  const inputJson = JSON.stringify({ code });
+  const inputJson = JSON.stringify({ reason: 'build', code });
   let round = 0;
 
   // 模拟包含思考增量、工具入参增量、工具调用与正文增量的完整两轮流式响应
@@ -287,7 +287,7 @@ test('ConsoleStreamConsumer streams text to stdout and all process events to std
   assert.match(err, /\[stream\] start/);
   assert.match(err, /\[step 1\] start/);
   assert.match(err, /\[reasoning\]\nthink hard\n/);
-  assert.match(err, /\[tool-input:run_js\] \{"code":"return 42"\}\n/);
+  assert.match(err, /\[tool-input:run_js\] \{"reason":"build","code":"return 42"\}\n/);
   assert.match(err, /\[tool-call\] run_js/);
   assert.match(err, /\[tool-result\] run_js => Exit code: 0/);
   assert.match(err, /\[text\]/);
@@ -314,7 +314,7 @@ test('AgentLoop does not mutate caller messages and stops cleanly at maxSteps', 
         type: 'tool-call',
         toolName: 'run_js',
         toolCallId: `call-${calls}`,
-        input: JSON.stringify({ code: `return ${calls}` }),
+        input: JSON.stringify({ reason: 'explore', code: `return ${calls}` }),
       },
       {
         type: 'finish',
@@ -488,7 +488,7 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
               type: 'tool-call',
               toolName: 'run_js',
               toolCallId: 's1',
-              input: JSON.stringify({ code: activateCode }),
+              input: JSON.stringify({ reason: 'explore', code: activateCode }),
             },
             {
               type: 'finish',
@@ -506,7 +506,7 @@ test('runAgent supports standalone SkillFeature via generic snippet events and d
                 type: 'tool-call',
                 toolName: 'run_js',
                 toolCallId: 's2',
-                input: JSON.stringify({ code: deactivateCode }),
+                input: JSON.stringify({ reason: 'build', code: deactivateCode }),
               },
               {
                 type: 'finish',
@@ -581,4 +581,96 @@ test('clampThinkingBudget reserves answer room when budget meets or exceeds maxT
   assert.equal(clampThinkingBudget(12288, 24576), 12288);
   assert.equal(clampThinkingBudget(20480, 20480), 16384);
   assert.equal(clampThinkingBudget(4096, 2048), 1024);
+});
+
+test('run_js enforces enum reason (explore|fix|build) and records full trajectory in events and metrics', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-reason-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const bus = new InMemoryEventBus();
+  let round = 0;
+
+  // 模拟 4 轮推理：explore -> 非法枚举(被 SDK 拦截不执行) -> fix -> build -> 收敛
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    const step = round++;
+    if (step === 0) {
+      // 校验下发给模型的 run_js Schema 强制要求 reason 枚举且系统提示词包含三态定义
+      const runJsTool = request.tools?.find((item) => item.name === 'run_js');
+      assert.ok(runJsTool && 'inputSchema' in runJsTool);
+      const schema = runJsTool.inputSchema as {
+        required?: string[];
+        properties?: Record<string, { enum?: string[] }>;
+      };
+      assert.ok(schema.required?.includes('reason'));
+      assert.ok(schema.required?.includes('code'));
+      assert.deepEqual(schema.properties?.reason?.enum, ['explore', 'fix', 'build']);
+      const sysText = String(request.prompt[0]?.content ?? '');
+      assert.match(sysText, /"explore"/);
+      assert.match(sysText, /"fix"/);
+      assert.match(sysText, /"build"/);
+    }
+
+    const callsByStep: Array<{ id: string; input: Record<string, unknown> } | null> = [
+      { id: 'c0', input: { reason: 'explore', code: 'return "inspect"' } },
+      { id: 'c-bad', input: { reason: 'guess', code: 'return "should-not-run"' } },
+      { id: 'c1', input: { reason: 'fix', code: 'return "patched"' } },
+      { id: 'c2', input: { reason: 'build', code: 'return "shipped"' } },
+      null,
+    ];
+    const current = callsByStep[step] ?? null;
+    if (current) {
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        {
+          type: 'tool-call',
+          toolName: 'run_js',
+          toolCallId: current.id,
+          input: JSON.stringify(current.input),
+        },
+        {
+          type: 'finish',
+          finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 4, text: 0, reasoning: 4 },
+          },
+        },
+      ]);
+    }
+
+    return makeModelStream([
+      { type: 'stream-start', warnings: [] },
+      { type: 'text-start', id: 't-final' },
+      { type: 'text-delta', id: 't-final', delta: 'done' },
+      { type: 'text-end', id: 't-final' },
+      {
+        type: 'finish',
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 12, noCache: 2, cacheRead: 10, cacheWrite: 0 },
+          outputTokens: { total: 2, text: 2, reasoning: 0 },
+        },
+      },
+    ]);
+  });
+
+  const result = await runAgent({
+    cwd,
+    prompt: 'Test reason trajectory',
+    maxSteps: 6,
+    eventBus: bus,
+  });
+
+  assert.equal(result.finalText, 'done');
+  assert.equal(result.totalToolCalls, 3);
+  assert.deepEqual(
+    result.toolCalls.map((call) => call.reason),
+    ['explore', 'fix', 'build']
+  );
+
+  const completedReasons = bus
+    .getHistory()
+    .filter((event) => event.type === 'tool.completed')
+    .map((event) => event.payload.record.reason);
+  assert.deepEqual(completedReasons, ['explore', 'fix', 'build']);
 });

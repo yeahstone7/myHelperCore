@@ -131,6 +131,9 @@ export class AiSdkAgentProducer implements AgentProducer {
         });
         activeStep = null;
 
+        // 将上下文层封箱后的最新独立 toolTrace 快照推送给消费层
+        await consumer.consumeToolTrace?.(context.getToolTrace());
+
         // 3. 记录本步指标；仅当未发起工具调用且本步未收到步间 steer 插话时自然收敛退出
         const toolExecMs = stepToolMsMap.get(step) ?? 0;
         this.recordStep(step, stepStartMs, toolExecMs, output, state);
@@ -241,6 +244,7 @@ export class AiSdkAgentProducer implements AgentProducer {
       ok: rec.ok,
       ...(rec.error ? { error: rec.error } : {}),
       ...(rec.innerCalls ? { innerCalls: rec.innerCalls } : {}),
+      ...(rec.reason ? { reason: rec.reason } : {}),
     });
 
     if (rec.innerCalls) {

@@ -1,5 +1,5 @@
 import { Box, Markdown, Spacer, Text, type TUI } from '@earendil-works/pi-tui';
-import type { StreamChunk, StreamConsumer } from '../core/contract/index.ts';
+import type { StreamChunk, StreamConsumer, ToolTraceSnapshot } from '../core/contract/index.ts';
 import { createMarkdownTheme, styles } from './theme.ts';
 import type { PiTuiStreamConsumerOptions, ToolCardRecord } from './type/tui.ts';
 
@@ -23,6 +23,8 @@ export class PiTuiStreamConsumer implements StreamConsumer {
   private activeMarkdown: Markdown | null = null;
   private textBuffer = '';
   private emittedText = false;
+  /** 最近一次从上下文层消费到的独立 `toolTrace` 只读快照。 */
+  private latestToolTrace?: ToolTraceSnapshot;
 
   /** 绑定顶层 TUI、对话历史容器与状态文案回调。 */
   constructor(options: PiTuiStreamConsumerOptions) {
@@ -34,6 +36,16 @@ export class PiTuiStreamConsumer implements StreamConsumer {
   /** 返回当前推理步是否已向 TUI 流式渲染过正文内容。 */
   get hasTextOutput(): boolean {
     return this.emittedText;
+  }
+
+  /** 返回最近一次从上下文层消费到的独立 `toolTrace` 只读快照。 */
+  get toolTrace(): ToolTraceSnapshot | undefined {
+    return this.latestToolTrace;
+  }
+
+  /** 消费上下文层推送的最新 `toolTrace` 只读快照，供 TUI 组件或调试面板直接读取。 */
+  consumeToolTrace(toolTrace: ToolTraceSnapshot): void {
+    this.latestToolTrace = toolTrace;
   }
 
   /** 在外部新大循环开始前重置流式组件引用，保证每轮输出视觉边界清晰。 */
@@ -200,20 +212,32 @@ function renderToolCardContent(
   return lines.join('\n');
 }
 
-/** 提取工具标题（对 run_js 摘取首行非注释语句，避免卡片过于抽象）。 */
+/** 提取工具标题（对 run_js 附带可选 reason 彩色标签并摘取首行非注释语句，避免卡片过于抽象）。 */
 function formatToolTitle(toolName: string, input: unknown): string {
   if (toolName === 'run_js' && typeof input === 'object' && input !== null && 'code' in input) {
-    const code = String((input as { code: unknown }).code);
+    const record = input as { code: unknown; reason?: unknown };
+    const reasonTag = formatReasonBadge(record.reason);
+    const prefix = reasonTag ? `run_js ${reasonTag}` : 'run_js';
+    const code = String(record.code);
     const firstLine = code
       .split('\n')
       .map((line) => line.trim())
       .find((line) => line.length > 0 && !line.startsWith('//'));
     if (firstLine) {
       const preview = firstLine.length > 64 ? `${firstLine.slice(0, 61)}...` : firstLine;
-      return `run_js · ${preview}`;
+      return `${prefix} · ${preview}`;
     }
+    return prefix;
   }
   return toolName;
+}
+
+/** 将 `run_js` 的 `reason` 枚举值渲染为区分语义的彩色标签（无效或缺失时返回空串）。 */
+function formatReasonBadge(reason: unknown): string {
+  if (reason === 'explore') return styles.cyan('[explore]');
+  if (reason === 'fix') return styles.yellow('[fix]');
+  if (reason === 'build') return styles.green('[build]');
+  return '';
 }
 
 /** 提取 run_js 脚本的前几行作为简洁预览。 */

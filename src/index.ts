@@ -209,7 +209,7 @@ async function runOneShot(
       await mkdir(dirname(resultJsonPath), { recursive: true });
       await writeFile(
         resultJsonPath,
-        JSON.stringify({ ...run, logFilePath }, null, 2) + '\n',
+        JSON.stringify({ ...run, toolTrace: session.context.toolTrace, logFilePath }, null, 2) + '\n',
         'utf8'
       );
     }
@@ -363,7 +363,7 @@ function parseMaxSteps(raw: string | undefined): number {
   return parsed;
 }
 
-/** 补打未被流式输出的最终正文（走 stdout），并将本轮大循环统计摘要写入 stderr。 */
+/** 补打未被流式输出的最终正文（走 stdout），并将本轮大循环统计摘要及 `run_js` reason 轨迹写入 stderr。 */
 function printRunOutputAndStats(run: AgentRunResult, consumer: ConsoleStreamConsumer): void {
   if (!consumer.hasTextOutput && run.finalText) {
     console.log(run.finalText);
@@ -371,6 +371,14 @@ function printRunOutputAndStats(run: AgentRunResult, consumer: ConsoleStreamCons
   console.error(
     `[myHelper] ${run.stepCount} rounds, ${requestedCalls(run)} attempts, ${run.totalToolCalls} executed, ${run.totalTokens} tokens, ${(run.wallTimeMs / 1000).toFixed(2)}s, finish=${run.finalFinishReason}`
   );
+  const reasons = run.toolCalls.map((call) => call.reason).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  if (reasons.length > 0) {
+    const counts = { explore: 0, fix: 0, build: 0 };
+    for (const r of reasons) counts[r]++;
+    console.error(
+      `[myHelper] reasons: ${reasons.join(' -> ')} (explore=${counts.explore}, fix=${counts.fix}, build=${counts.build})`
+    );
+  }
 }
 
 /** 在 CLI 模式下将任务清单进度变更简洁输出至 stderr（不污染 stdout 主输出）。 */

@@ -25,6 +25,9 @@ export const compactionReasonSchema = z.enum(['threshold', 'manual']);
 /** 上下文压缩策略校验 Schema。 */
 export const compactionStrategySchema = z.enum(['fork', 'standalone']);
 
+/** `run_js` 上一轮状态评价枚举校验 Schema。 */
+export const runJsReasonSchema = z.enum(['explore', 'fix', 'build']);
+
 /** 所有领域事件共享的基础信封字段（供核心与外层扩展 Schema 复用）。 */
 export const baseEnvelopeFields = {
   source: eventSourceTagSchema,
@@ -62,6 +65,7 @@ const toolExecutionRecordSchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
   innerCalls: z.record(z.string(), z.number()).optional(),
+  reason: runJsReasonSchema.optional(),
 });
 
 /** `user.message` 领域事件校验 Schema。 */

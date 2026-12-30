@@ -47,7 +47,7 @@ test('AgentSession outer loop handles external events across multiple turns with
       round0SystemText = sysText;
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: activateCode }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'explore', code: activateCode }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -85,7 +85,7 @@ test('AgentSession outer loop handles external events across multiple turns with
       assert.match(promptJson, /follow up question/);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c2', input: JSON.stringify({ code: calcCode }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c2', input: JSON.stringify({ reason: 'build', code: calcCode }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },

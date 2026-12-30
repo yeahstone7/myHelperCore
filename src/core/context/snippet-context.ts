@@ -12,10 +12,12 @@ import type {
   SnippetUpsertedEvent,
   StepMaterial,
   ToolCompletedEvent,
+  ToolTraceSnapshot,
   TurnSnippet,
   Unsubscribe,
   UserMessageEvent,
 } from '../contract/index.ts';
+import { ToolTrace } from './tool-trace.ts';
 import type { SnippetContextOptions } from './type/context.ts';
 
 /**
@@ -31,6 +33,8 @@ export class SnippetContext implements AgentContext {
   private readonly pendingToolResults = new Map<number, ToolResultPart[]>();
   /** 暂存步内动态注入的 timeline 片段，等本步 TurnSnippet 封箱后按原序紧随追加以保护 KV Cache。 */
   private readonly pendingAfterTurn = new Map<string, ContextSnippet>();
+  /** 独立维护的工具调用轨迹（含 reason 与错误信号及历次压缩前归档快照）。 */
+  private readonly trace = new ToolTrace();
   /** 当前正在执行中的推理轮次编号（beginStep/prepare 置位，model.step.completed 复位）。 */
   private inFlightStep: number | null = null;
   private detachCurrent?: Unsubscribe;
@@ -95,9 +99,19 @@ export class SnippetContext implements AgentContext {
     return this.snapshotMaterial();
   }
 
+  /** 返回当前上下文层维护的独立 `toolTrace` 只读快照（等同于 `getToolTrace()`）。 */
+  get toolTrace(): ToolTraceSnapshot {
+    return this.trace.snapshot();
+  }
+
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于外部审计与持久化。 */
   getSnippets(): readonly ContextSnippet[] {
     return [...this.snippets.values()];
+  }
+
+  /** 返回当前上下文层维护的独立 `toolTrace` 只读快照（含活跃窗口与历次压缩前归档快照）。 */
+  getToolTrace(): ToolTraceSnapshot {
+    return this.trace.snapshot();
   }
 
   /** 返回当前 timeline 槽位投影后的 ModelMessage 数组快照，便于测试与续聊读取。 */
@@ -123,17 +137,19 @@ export class SnippetContext implements AgentContext {
     this.snippets.set(snippet.id, snippet);
   }
 
-  /** 处理 tool.completed 事件：按轮次暂存工具结果分片，等待同轮模型回复到达后原子封箱。 */
+  /** 处理 tool.completed 事件：按轮次暂存工具结果分片并记录独立 `toolTrace` 条目。 */
   private onToolCompleted(event: ToolCompletedEvent): void {
     const bucket = this.pendingToolResults.get(event.step) ?? [];
     bucket.push(event.payload.record.resultPart);
     this.pendingToolResults.set(event.step, bucket);
+    this.trace.recordToolCompleted(event);
   }
 
-  /** 处理 model.step.completed 事件：取出同轮工具结果封箱为原子 TurnSnippet，并冲刷步内延迟块。 */
+  /** 处理 model.step.completed 事件：取出同轮工具结果封箱为原子 TurnSnippet，提交 `toolTrace` 并冲刷步内延迟块。 */
   private onModelStepCompleted(event: ModelStepCompletedEvent): void {
     const toolResults = this.pendingToolResults.get(event.step) ?? [];
     this.pendingToolResults.delete(event.step);
+    this.trace.commitStep(event.step);
 
     const turn: TurnSnippet = {
       id: `turn:${event.step}`,
@@ -205,6 +221,9 @@ export class SnippetContext implements AgentContext {
    * 完整保留系统指令与所有活跃扩展 BlockSnippet（如规则/记忆等通用语义块）。
    */
   private onContextCompacted(event: ContextCompactedEvent): void {
+    // 压缩折叠旧轮次前，先将对应轮次的 toolTrace 独立归档保存，避免随 TurnSnippet 一并丢失
+    this.trace.archiveCompacted(event);
+
     const { summaryId, summary, reason, strategy, removedSnippetIds } = event.payload;
     const removedSet = new Set(removedSnippetIds);
     const summarySnippet: BlockSnippet = {
@@ -251,6 +270,7 @@ export class SnippetContext implements AgentContext {
     if (this.inFlightStep === null) return;
 
     this.pendingToolResults.delete(this.inFlightStep);
+    this.trace.rollbackStep(this.inFlightStep);
     for (const pending of this.pendingAfterTurn.values()) {
       this.snippets.set(pending.id, pending);
     }

@@ -67,6 +67,53 @@ test('event schema validates valid domain events and rejects malformed payloads'
       }),
     /too_small|>=0/i
   );
+
+  const validToolWithReason = validateAgentEvent({
+    type: 'tool.completed',
+    source: 'consumer',
+    step: 0,
+    timestamp: Date.now(),
+    payload: {
+      record: {
+        resultPart: {
+          type: 'tool-result',
+          toolCallId: 'c1',
+          toolName: 'run_js',
+          output: { type: 'text', value: 'ok' },
+        },
+        toolName: 'run_js',
+        durationMs: 5,
+        ok: true,
+        reason: 'fix',
+      },
+    },
+  });
+  assert.equal(validToolWithReason.type, 'tool.completed');
+
+  assert.throws(
+    () =>
+      validateAgentEvent({
+        type: 'tool.completed',
+        source: 'consumer',
+        step: 0,
+        timestamp: Date.now(),
+        payload: {
+          record: {
+            resultPart: {
+              type: 'tool-result',
+              toolCallId: 'c2',
+              toolName: 'run_js',
+              output: { type: 'text', value: 'ok' },
+            },
+            toolName: 'run_js',
+            durationMs: 5,
+            ok: true,
+            reason: 'invalid-reason',
+          },
+        },
+      }),
+    /invalid_value|explore|fix|build/i
+  );
 });
 
 test('InMemoryEventBus enforces await barrier order, typed filtering, unsubscribe, and history', async () => {

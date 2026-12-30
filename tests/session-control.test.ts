@@ -61,7 +61,7 @@ test('mid-step error rolls back inFlightStep atomically, preserves earlier turns
     if (idx === 0) {
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: step0Code }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'explore', code: step0Code }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -140,7 +140,7 @@ test('session.abort() kills in-flight run_js bash sandbox immediately and keeps 
           type: 'tool-call',
           toolName: 'run_js',
           toolCallId: 'c-sleep',
-          input: JSON.stringify({ code: 'return await tools.bash({ command: "sleep 5", timeout: 10 })' }),
+          input: JSON.stringify({ reason: 'explore', code: 'return await tools.bash({ command: "sleep 5", timeout: 10 })' }),
         },
         {
           type: 'finish',
@@ -218,7 +218,7 @@ test('followUp mode delays message emission until active run finishes without le
       await delay(50);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: 'return 1' }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'build', code: 'return 1' }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },

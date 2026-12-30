@@ -149,6 +149,7 @@ export class DefaultAgentRuntime implements AgentRuntime {
     });
     if (result.compacted) {
       this.lastInputTokens = 0;
+      await this.consumer.consumeToolTrace?.(this.context.getToolTrace());
     }
     return result;
   }
@@ -199,6 +200,8 @@ export class DefaultAgentRuntime implements AgentRuntime {
       for (const hook of hooks) {
         await hook.onStart?.();
       }
+      // 压缩执行前先将当前窗口的 toolTrace 快照同步给消费层，确保消费者能感知压缩前轨迹
+      await this.consumer.consumeToolTrace?.(this.context.getToolTrace());
       result = await this.compactor.compact(this.context, this.bus, {
         reason: 'threshold',
         beforeInputTokens: inputTokens,

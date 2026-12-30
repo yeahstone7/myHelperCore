@@ -6,6 +6,7 @@ import type {
   EventSource,
   InstructionSnippet,
   StepMaterial,
+  ToolTraceSnapshot,
   Unsubscribe,
 } from '../contract/index.ts';
 import { formatBlockSnippet, renderTimelineSnippet } from './snippet-context.ts';
@@ -89,9 +90,19 @@ export class FrozenPrefixContext implements AgentContext {
     };
   }
 
+  /** 返回底层逻辑视图维护的独立 `toolTrace` 只读快照（等同于 `getToolTrace()`）。 */
+  get toolTrace(): ToolTraceSnapshot {
+    return this.logical.getToolTrace();
+  }
+
   /** 返回底层逻辑视图的真实 Snippet[] 快照（供审计、持久化与压缩使用）。 */
   getSnippets(): readonly ContextSnippet[] {
     return this.logical.getSnippets();
+  }
+
+  /** 返回底层逻辑视图维护的独立 `toolTrace` 只读快照（含活跃窗口与历次压缩前归档快照）。 */
+  getToolTrace(): ToolTraceSnapshot {
+    return this.logical.getToolTrace();
   }
 
   /** 清空冻结缓存态，使下一轮 prepare() 基于最新逻辑视图重新拍板生成干净前缀（用于上下文压缩/重置）。 */

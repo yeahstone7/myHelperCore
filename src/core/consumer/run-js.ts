@@ -84,7 +84,7 @@ export class RunJsConsumer implements StreamConsumer {
     }
 
     // 解析参数并校验超时（非法值回退默认 60 秒），透传急停信号支持毫秒级终止沙箱与子进程
-    const { code, timeout } = runJsArgsSchema.parse(call.input);
+    const { reason, code, timeout } = runJsArgsSchema.parse(call.input);
     const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
     const timeoutSec = isValidTimeout ? timeout : 60;
     const res = await this.runner.run(code, timeoutSec, signal);
@@ -96,6 +96,7 @@ export class RunJsConsumer implements StreamConsumer {
         error: 'Script cancelled',
         durationMs: res.durationMs,
         innerCalls: res.innerCalls,
+        reason,
       };
     }
 
@@ -118,6 +119,7 @@ export class RunJsConsumer implements StreamConsumer {
       ...(ok ? {} : { error: `JavaScript exited with code ${res.exitCode}` }),
       durationMs: res.durationMs,
       innerCalls: res.innerCalls,
+      reason,
     };
   }
 }
@@ -147,6 +149,7 @@ function formatRunJsOutput(
 
 /** 消费层局部入参校验 Schema，避免反向依赖原材料层 context/。 */
 const runJsArgsSchema = z.object({
+  reason: z.enum(['explore', 'fix', 'build']),
   code: z.string(),
   timeout: z.number().optional(),
 });

@@ -1,5 +1,12 @@
 import type { ModelMessage, ToolResultPart, ToolSet } from 'ai';
-import type { EventSource, EventSourceTag, Unsubscribe } from './event.ts';
+import type { RunJsReason } from './consumer.ts';
+import type {
+  CompactionReason,
+  CompactionStrategy,
+  EventSource,
+  EventSourceTag,
+  Unsubscribe,
+} from './event.ts';
 
 /** 会话启动时的输入消息形态：传单条文本 prompt，或直接传多轮 ModelMessage 数组（二选一）。 */
 export type AgentPromptInput =
@@ -78,10 +85,64 @@ export interface StepMaterial {
 }
 
 /**
- * 原材料层核心契约：主动订阅事件源（attach），将领域事件聚合为 ContextSnippet[]，
+ * 单次工具调用轨迹条目（`toolTrace` 独立数据结构）：
+ * 剥离冗长工具输出正文，仅保留轮次、调用标识、模型自评 `reason` 与工具执行错误信号，
+ * 供消费者（展示/分析/突变检测）与上下文层压缩归档直接消费。
+ */
+export interface ToolTraceEntry {
+  /** 所属推理轮次编号（从 0 开始）。 */
+  step: number;
+  /** 对应的工具调用唯一标识（便于回溯原 TurnSnippet 中的 toolResult）。 */
+  toolCallId: string;
+  /** 工具名称（如 `run_js`）。 */
+  toolName: string;
+  /** 本次调用前模型对上一小轮状态的枚举评价（非 `run_js` 或旧日志回放时可缺省）。 */
+  reason?: RunJsReason;
+  /** 工具业务语义是否成功（false 表示非零退出、参数校验失败或执行抛错）。 */
+  ok: boolean;
+  /** 工具调用失败时的简要错误说明（成功时为 undefined）。 */
+  error?: string;
+  /** 工具执行耗时（毫秒）。 */
+  durationMs: number;
+  /** 记录产生时间戳（毫秒级 Unix 时间戳）。 */
+  timestamp: number;
+}
+
+/** 单次上下文压缩前由上下文层归档保存的 `toolTrace` 快照。 */
+export interface ToolTraceArchive {
+  /** 本次压缩写入的摘要块 ID（如 `context:summary`）。 */
+  summaryId: string;
+  /** 触发本次压缩的原因（threshold 或 manual）。 */
+  reason: CompactionReason;
+  /** 本次压缩实际采用的策略（fork 或 standalone）。 */
+  strategy: CompactionStrategy;
+  /** 本次压缩折叠移除的旧 Snippet ID 列表。 */
+  removedSnippetIds: readonly string[];
+  /** 本次压缩完成时间戳（毫秒级 Unix 时间戳）。 */
+  compactedAt: number;
+  /** 压缩前归属被折叠轮次的完整 `toolTrace` 条目快照（按执行顺序排列）。 */
+  entries: readonly ToolTraceEntry[];
+}
+
+/**
+ * 上下文层维护的独立 `toolTrace` 只读快照：
+ * - `current`：当前活跃（尚未被压缩折叠）窗口的工具调用轨迹；
+ * - `archives`：历次上下文压缩前保存的历史归档快照（压缩后仍完整可查）；
+ * - `all`：跨压缩窗口按执行先后顺序展开的全量工具调用轨迹。
+ */
+export interface ToolTraceSnapshot {
+  readonly current: readonly ToolTraceEntry[];
+  readonly archives: readonly ToolTraceArchive[];
+  readonly all: readonly ToolTraceEntry[];
+}
+
+/**
+ * 原材料层核心契约：主动订阅事件源（attach），将领域事件聚合为 ContextSnippet[] 与独立 toolTrace，
  * 并在每轮推理前通过 prepare() 投影渲染出不可变的 StepMaterial。
  */
 export interface AgentContext {
+  /** 当前上下文层维护的独立 `toolTrace` 只读快照（等同于 `getToolTrace()`）。 */
+  readonly toolTrace: ToolTraceSnapshot;
   /** 主动订阅事件源，开始监听领域事件并聚合维护内部 Snippet[]；返回取消订阅函数。 */
   attach(source: EventSource): Unsubscribe;
   /** 可选：通知上下文进入第 step 轮推理态（不执行全量投影渲染，供外层缓存装饰器避免重复渲染）。 */
@@ -92,4 +153,6 @@ export interface AgentContext {
   prepare(step: number): Promise<StepMaterial> | StepMaterial;
   /** 返回当前已聚合的全部 Snippet 浅拷贝快照，便于审计、调试或持久化。 */
   getSnippets(): readonly ContextSnippet[];
+  /** 返回当前上下文层维护的独立 `toolTrace` 只读快照（含活跃窗口与历次压缩前归档快照）。 */
+  getToolTrace(): ToolTraceSnapshot;
 }

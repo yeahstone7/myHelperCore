@@ -1,4 +1,5 @@
 import type { StreamChunk, StreamConsumer } from '../contract/consumer.ts';
+import type { ToolTraceSnapshot } from '../contract/context.ts';
 
 /**
  * 组合流式消费者：将生产层吐出的每条 StreamChunk 按注册顺序广播给多个消费者，
@@ -30,6 +31,13 @@ export class CompositeStreamConsumer implements StreamConsumer {
   async settleStep(step: number): Promise<void> {
     for (const consumer of this.consumers) {
       await consumer.settleStep?.(step);
+    }
+  }
+
+  /** 将上下文层最新的独立 `toolTrace` 只读快照依次广播给所有已注册的消费者。 */
+  async consumeToolTrace(toolTrace: ToolTraceSnapshot): Promise<void> {
+    for (const consumer of this.consumers) {
+      await consumer.consumeToolTrace?.(toolTrace);
     }
   }
 

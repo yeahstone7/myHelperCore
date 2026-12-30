@@ -1,4 +1,4 @@
-import type { StreamConsumer } from './consumer.ts';
+import type { RunJsReason, StreamConsumer } from './consumer.ts';
 import type { AgentContext, AgentPromptInput } from './context.ts';
 import type { EventBus, Unsubscribe } from './event.ts';
 import type { AgentFeature } from './feature.ts';
@@ -125,6 +125,8 @@ export interface ToolCallMetric {
   error?: string;
   /** 脚本类工具内部通过桥接实际调用各宿主原语的次数分布。 */
   innerCalls?: Record<string, number>;
+  /** 可选：本次 `run_js` 调用前模型对上一小轮状态的枚举评价。 */
+  reason?: RunJsReason;
 }
 
 /** 单轮 LLM 请求的耗时、Token 与工具调用指标。 */

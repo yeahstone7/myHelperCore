@@ -31,7 +31,8 @@ function buildCodeModeSystemPrompt(options: CodeModeContextOptions): string {
   const sections = [
     'You are a coding assistant running inside myHelper.',
     'CRITICAL: Your ONLY registered tool is `run_js`. NEVER call `tools.read`, `tools.write`, `tools.edit`, `tools.bash`, `read`, `write`, `edit`, or `bash` directly as tool names.',
-    'Every action MUST be executed by calling `run_js({ code })`, passing the JavaScript body of an async function (use `await` and `return`, no Markdown fences).',
+    'Every action MUST be executed by calling `run_js({ reason, code })`, passing the JavaScript body of an async function (use `await` and `return`, no Markdown fences).',
+    'Before each `run_js` call, ALWAYS set `reason` to evaluate the previous turn honestly: `"explore"` (no concrete conclusion yet or initial discovery — need further investigation), `"fix"` (the previous turn introduced a problem or an earlier problem remains unresolved), or `"build"` (optimistic with a clear path forward, actively advancing toward the goal).',
     'Each `run_js` call runs in a fresh QuickJS WASM sandbox with fresh globals; workspace files persist. Standard ECMAScript is available; no Node imports, `require`, `process`, timers, or `fetch`.',
     'NEVER declare a local variable named `tools` (e.g. `const tools = ...` or `const [..., tools] = ...`); doing so shadows the global `tools` object in a JS TDZ and throws `ReferenceError: tools is not initialized`.',
     '',
@@ -84,6 +85,11 @@ function buildCodeModeSystemPrompt(options: CodeModeContextOptions): string {
 
 /** `run_js` 工具的入参校验 Schema。 */
 const runJsInputSchema = z.object({
+  reason: z
+    .enum(['explore', 'fix', 'build'])
+    .describe(
+      'Evaluation of the previous turn before this call: "explore" (no concrete conclusion yet, further exploration needed), "fix" (previous turn introduced an issue or an earlier issue remains unresolved), or "build" (optimistic, clear path advancing toward the goal).'
+    ),
   code: z.string().describe('JavaScript source code to execute'),
   timeout: z.number().optional().describe('Timeout in seconds (default 60)'),
 });

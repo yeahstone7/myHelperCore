@@ -99,7 +99,7 @@ test('ChecklistFeature freezes guide, appends tail updates, survives mid-run com
       assert.match(sysText, /checklist__update/);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: step0Code }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'explore', code: step0Code }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -127,7 +127,7 @@ test('ChecklistFeature freezes guide, appends tail updates, survives mid-run com
       assert.match(promptText, /- \[~\] Inspect contracts/);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c1', input: JSON.stringify({ code: step1Code }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c1', input: JSON.stringify({ reason: 'build', code: step1Code }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -145,7 +145,7 @@ test('ChecklistFeature freezes guide, appends tail updates, survives mid-run com
       assert.match(promptText, /- \[~\] Implement feature/);
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c2', input: JSON.stringify({ code: step2Code }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c2', input: JSON.stringify({ reason: 'build', code: step2Code }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -246,7 +246,7 @@ test('ChecklistFeature auto-closes unfinished items on run.completed so spinner 
     if (idx === 0) {
       return makeModelStream([
         { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ code: partialCode }) },
+        { type: 'tool-call', toolName: 'run_js', toolCallId: 'c0', input: JSON.stringify({ reason: 'explore', code: partialCode }) },
         {
           type: 'finish',
           finishReason: { unified: 'tool-calls', raw: 'tool-calls' },

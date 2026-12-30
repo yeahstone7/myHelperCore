@@ -1,4 +1,5 @@
 import type { StreamChunk, StreamConsumer } from '../contract/consumer.ts';
+import type { ToolTraceSnapshot } from '../contract/context.ts';
 import type { ConsoleStreamConsumerOptions, TextWriter } from './type/consumer.ts';
 
 /**
@@ -16,6 +17,8 @@ export class ConsoleStreamConsumer implements StreamConsumer {
   private stepIndex = 0;
   /** 是否已经向 stdout 流式输出过非空正文内容，供 CLI 避免重复打印最终结果。 */
   private emittedText = false;
+  /** 最近一次从上下文层消费到的独立 `toolTrace` 只读快照。 */
+  private latestToolTrace?: ToolTraceSnapshot;
 
   /** 初始化终端流式消费者，支持注入自定义输出流便于测试或重定向。 */
   constructor(options: ConsoleStreamConsumerOptions = {}) {
@@ -26,6 +29,16 @@ export class ConsoleStreamConsumer implements StreamConsumer {
   /** 返回本次流式消费期间是否已向 stdout 输出过正文文本。 */
   get hasTextOutput(): boolean {
     return this.emittedText;
+  }
+
+  /** 返回最近一次从上下文层消费到的独立 `toolTrace` 只读快照。 */
+  get toolTrace(): ToolTraceSnapshot | undefined {
+    return this.latestToolTrace;
+  }
+
+  /** 消费上下文层推送的最新 `toolTrace` 只读快照，供外部调用方读取或做诊断展示。 */
+  consumeToolTrace(toolTrace: ToolTraceSnapshot): void {
+    this.latestToolTrace = toolTrace;
   }
 
   /** 逐条消费并打印流式事件，覆盖 AI SDK TextStreamPart 的全部事件类型。 */

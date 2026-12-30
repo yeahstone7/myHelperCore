@@ -353,7 +353,7 @@ test('createAgentNode automatically compacts context mid-run inside AgentRuntime
               type: 'tool-call',
               toolName: 'run_js',
               toolCallId: 'dag-c0',
-              input: JSON.stringify({ code: 'return 123' }),
+              input: JSON.stringify({ reason: 'build', code: 'return 123' }),
             });
             controller.enqueue({
               type: 'finish',

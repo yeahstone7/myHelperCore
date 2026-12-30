@@ -1,7 +1,11 @@
 import type { TextStreamPart, ToolResultPart, ToolSet } from 'ai';
+import type { ToolTraceSnapshot } from './context.ts';
 
 /** 单条高频流式输出事件，覆盖思考增量、正文增量、工具输入/调用/结果、轮次起止与错误等全部 chunk 类型。 */
 export type StreamChunk = TextStreamPart<ToolSet>;
+
+/** `run_js` 调用前对上一小轮状态的枚举评价：explore（尚无结论需继续探索）、fix（引入或遗留问题待修复）、build（思路清晰正向推进）。 */
+export type RunJsReason = 'explore' | 'fix' | 'build';
 
 /** 单次由模型产出、经参数校验通过的合法工具调用描述。 */
 export interface ToolCallInvocation {
@@ -22,6 +26,8 @@ export interface ToolExecutionOutcome {
   durationMs?: number;
   /** 可选：该次调用关联的底层宿主原语或领域工具计数分布。 */
   innerCalls?: Record<string, number>;
+  /** 可选：本次 `run_js` 调用前模型对上一小轮状态的枚举评价。 */
+  reason?: RunJsReason;
 }
 
 /** 消费单次合法工具调用并返回结构化执行结果的函数签名（支持透传 AbortSignal 急停）。 */
@@ -39,6 +45,8 @@ export interface ToolExecutionRecord {
   error?: string;
   /** 该次调用关联的底层宿主原语或领域工具计数分布。 */
   innerCalls?: Record<string, number>;
+  /** 可选：本次 `run_js` 调用前模型对上一小轮状态的枚举评价。 */
+  reason?: RunJsReason;
 }
 
 /**
@@ -52,6 +60,8 @@ export interface StreamConsumer {
   consume(chunk: StreamChunk): void | PromiseLike<void>;
   /** 可选：单步流结束后等待本步并行工具全部落定并按序发完领域事件，保证轮次屏障。 */
   settleStep?(step: number): void | PromiseLike<void>;
+  /** 可选：在每轮封箱或上下文压缩前后消费上下文层维护的独立 `toolTrace` 只读快照。 */
+  consumeToolTrace?(toolTrace: ToolTraceSnapshot): void | PromiseLike<void>;
   /** 可选：整条会话结束后冲刷未闭合的换行或内部输出缓冲。 */
   flush?(): void | PromiseLike<void>;
   /** 可选：整条会话结束后释放消费者持有的外部资源（如终止沙箱 Worker 线程）。 */

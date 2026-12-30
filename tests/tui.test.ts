@@ -30,13 +30,13 @@ test('PiTuiStreamConsumer renders reasoning, run_js tool cards, and streaming Ch
     type: 'tool-call',
     toolCallId: 'tc-1',
     toolName: 'run_js',
-    input: { code: 'return await tools.bash({ command: "node skills/test/test.ts" })' },
+    input: { reason: 'explore', code: 'return await tools.bash({ command: "node skills/test/test.ts" })' },
   });
   consumer.consume({
     type: 'tool-result',
     toolCallId: 'tc-1',
     toolName: 'run_js',
-    input: { code: 'return await tools.bash({ command: "node skills/test/test.ts" })' },
+    input: { reason: 'explore', code: 'return await tools.bash({ command: "node skills/test/test.ts" })' },
     output: 'Exit code: 0\n\nHello World',
   });
   consumer.consume({ type: 'text-delta', id: 't1', text: '## 执行结果\n\n输出为 **' });
@@ -47,7 +47,7 @@ test('PiTuiStreamConsumer renders reasoning, run_js tool cards, and streaming Ch
   assert.equal(consumer.hasTextOutput, true);
   assert.ok(renderCalls >= 5);
   assert.match(rendered, /先检查测试脚本/);
-  assert.match(rendered, /✓ run_js/);
+  assert.match(rendered, /✓ run_js \[explore\]/);
   assert.match(rendered, /Hello World/);
   assert.match(rendered, /执行结果/);
   assert.match(rendered, /你好！/);
@@ -64,20 +64,20 @@ test('PiTuiStreamConsumer marks non-zero exit code tool cards as failed and supp
     type: 'tool-call',
     toolCallId: 'tc-err',
     toolName: 'run_js',
-    input: { code: 'throw new Error("boom")' },
+    input: { reason: 'fix', code: 'throw new Error("boom")' },
   });
   consumer.consume({
     type: 'tool-result',
     toolCallId: 'tc-err',
     toolName: 'run_js',
-    input: { code: 'throw new Error("boom")' },
+    input: { reason: 'fix', code: 'throw new Error("boom")' },
     output: 'Exit code: 1\n\nError: boom',
   });
   consumer.renderFallbackText('脚本执行失败。');
 
   const rendered = stripTerminalSequences(transcript.render(80).join('\n'));
   assert.equal(consumer.hasTextOutput, false);
-  assert.match(rendered, /✗ run_js/);
+  assert.match(rendered, /✗ run_js \[fix\]/);
   assert.match(rendered, /Error: boom/);
   assert.match(rendered, /脚本执行失败。/);
 });

@@ -52,10 +52,15 @@ function makeTextStopStream(text: string, inTok = 20, outTok = 5): DoStreamResul
 }
 
 /** 构造单轮触发 `run_js` 的工具调用响应。 */
-function makeRunJsStream(callId: string, code: string, inTok = 15): DoStreamResult {
+function makeRunJsStream(
+  callId: string,
+  code: string,
+  inTok = 15,
+  reason: 'explore' | 'fix' | 'build' = 'build'
+): DoStreamResult {
   return makeStream([
     { type: 'stream-start', warnings: [] },
-    { type: 'tool-call', toolName: 'run_js', toolCallId: callId, input: JSON.stringify({ code }) },
+    { type: 'tool-call', toolName: 'run_js', toolCallId: callId, input: JSON.stringify({ reason, code }) },
     {
       type: 'finish',
       finishReason: { unified: 'tool-calls', raw: 'tool-calls' },

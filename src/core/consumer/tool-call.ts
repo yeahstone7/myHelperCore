@@ -111,6 +111,7 @@ export class ToolCallConsumer implements StreamConsumer {
         ok,
         ...(outcome.error ? { error: outcome.error } : {}),
         ...(outcome.innerCalls ? { innerCalls: outcome.innerCalls } : {}),
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
       };
     } catch (error) {
       const durationMs = Math.round(performance.now() - t0);

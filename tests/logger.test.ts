@@ -46,7 +46,7 @@ test('createJsonlLoggerFeature persists full ordered AgentEvent stream to global
     const parts: StreamPart[] = first
       ? [
           { type: 'stream-start', warnings: [] },
-          { type: 'tool-call', toolName: 'run_js', toolCallId: 'log-c1', input: JSON.stringify({ code }) },
+          { type: 'tool-call', toolName: 'run_js', toolCallId: 'log-c1', input: JSON.stringify({ reason: 'explore', code }) },
           {
             type: 'finish',
             finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
@@ -123,4 +123,8 @@ test('createJsonlLoggerFeature persists full ordered AgentEvent stream to global
   assert.ok(started && started.type === 'session.started');
   assert.equal(started.payload.cwd, cwd);
   assert.match(started.payload.instructions, /run_js/);
+
+  const toolDone = parsed.find((e) => e.type === 'tool.completed');
+  assert.ok(toolDone && toolDone.type === 'tool.completed');
+  assert.equal(toolDone.payload.record.reason, 'explore');
 });
