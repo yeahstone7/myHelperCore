@@ -8,7 +8,11 @@ import type {
   ModelProviderOptions,
   ReasoningEffort,
 } from '../../core/contract/index.ts';
-import { clampThinkingBudget, stripAssistantReasoningFromBody } from '../base.ts';
+import {
+  applyParallelToolCallsToBody,
+  clampThinkingBudget,
+  stripAssistantReasoningFromBody,
+} from '../base.ts';
 import type { CloudAdapterContext } from '../type/config.ts';
 
 /** 按思考强度估算 Anthropic / Google 等预算制接口的默认思考 Token 预算。 */
@@ -121,7 +125,7 @@ export function createCloudLanguageModel(
         next.thinking_budget = clampThinkingBudget(rawBudget, rawMaxTokens);
       }
 
-      return next;
+      return applyParallelToolCallsToBody(next, callOptions.parallelToolCalls);
     },
   });
 
@@ -130,42 +134,51 @@ export function createCloudLanguageModel(
 
 /**
  * 为原生云端协议（OpenAI / Anthropic / Google）构造传给 `streamText` / `generateText` 的 `providerOptions`。
- * OpenAI 兼容协议已在 `transformRequestBody` 中注入思考参数，无需额外 `providerOptions`。
+ * OpenAI 兼容协议已在 `transformRequestBody` 中注入思考参数与 `parallel_tool_calls`，无需额外 `providerOptions`。
  */
 export function buildCloudProviderOptions(
   ctx: CloudAdapterContext,
   callOptions: ModelCallOptions
 ): ModelProviderOptions | undefined {
-  if (!ctx.supportsReasoning) return undefined;
-  const effort = normalizeReasoningEffort(
-    callOptions.reasoningEffort,
-    ctx.supportedReasoningEfforts
-  );
-  const budget = callOptions.thinkingBudget;
-  if (!effort && budget === undefined) return undefined;
+  const disableParallelTools = callOptions.parallelToolCalls === false;
+  const effort = ctx.supportsReasoning
+    ? normalizeReasoningEffort(callOptions.reasoningEffort, ctx.supportedReasoningEfforts)
+    : undefined;
+  const budget = ctx.supportsReasoning ? callOptions.thinkingBudget : undefined;
 
   if (ctx.protocol === 'openai') {
-    if (!effort || effort === 'none') return undefined;
-    const mapped = effort === 'max' || effort === 'xhigh' ? 'high' : effort;
-    return {
-      openai: { reasoningEffort: mapped },
-    } as ModelProviderOptions;
+    const openaiOpts: Record<string, unknown> = {};
+    if (effort && effort !== 'none') {
+      openaiOpts.reasoningEffort = effort === 'max' || effort === 'xhigh' ? 'high' : effort;
+    }
+    if (disableParallelTools) {
+      openaiOpts.parallelToolCalls = false;
+    }
+    return Object.keys(openaiOpts).length > 0
+      ? ({ openai: openaiOpts } as ModelProviderOptions)
+      : undefined;
   }
 
   if (ctx.protocol === 'anthropic') {
+    const anthropicOpts: Record<string, unknown> = {};
     if (effort === 'none') {
-      return {
-        anthropic: { thinking: { type: 'disabled' } },
-      } as ModelProviderOptions;
+      anthropicOpts.thinking = { type: 'disabled' };
+    } else {
+      const budgetTokens = budget ?? (effort ? EFFORT_TO_BUDGET_TOKENS[effort] : undefined);
+      if (budgetTokens) {
+        anthropicOpts.thinking = { type: 'enabled', budgetTokens };
+      }
     }
-    const budgetTokens = budget ?? (effort ? EFFORT_TO_BUDGET_TOKENS[effort] : undefined);
-    if (!budgetTokens) return undefined;
-    return {
-      anthropic: { thinking: { type: 'enabled', budgetTokens } },
-    } as ModelProviderOptions;
+    if (disableParallelTools) {
+      anthropicOpts.disableParallelToolUse = true;
+    }
+    return Object.keys(anthropicOpts).length > 0
+      ? ({ anthropic: anthropicOpts } as ModelProviderOptions)
+      : undefined;
   }
 
   if (ctx.protocol === 'google') {
+    if (!effort && budget === undefined) return undefined;
     if (effort === 'none') {
       return {
         google: { thinkingConfig: { thinkingBudget: 0 } },

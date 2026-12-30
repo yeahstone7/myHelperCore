@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runAgent } from '../src/core/agent.ts';
 import { ConsoleStreamConsumer } from '../src/core/consumer/console.ts';
+import { PARALLEL_RUN_JS_REJECTED_MESSAGE } from '../src/core/consumer/run-js.ts';
 import { ToolCallConsumer } from '../src/core/consumer/tool-call.ts';
 import { normalizePromptInput, SnippetContext } from '../src/core/context/snippet-context.ts';
 import type { StreamChunk } from '../src/core/contract/consumer.ts';
@@ -674,4 +676,115 @@ test('run_js enforces enum reason (explore|fix|build) and records full trajector
     .filter((event) => event.type === 'tool.completed')
     .map((event) => event.payload.record.reason);
   assert.deepEqual(completedReasons, ['explore', 'fix', 'build']);
+});
+
+test('Code-Mode forbids parallel run_js calls in prompt and rejects extra run_js calls in the same step', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-no-parallel-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const bus = new InMemoryEventBus();
+  let round = 0;
+
+  // 模拟第 0 轮模型无视协议标记并发发出 2 次 run_js，第 1 轮改为单次 run_js，第 2 轮收敛
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    const step = round++;
+    if (step === 0) {
+      const sysText = String(request.prompt[0]?.content ?? '');
+      assert.match(sysText, /AT MOST ONE `run_js` tool call per turn/);
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        {
+          type: 'tool-call',
+          toolName: 'run_js',
+          toolCallId: 'c-first',
+          input: JSON.stringify({
+            reason: 'build',
+            code: 'await tools.write({ path: "first.txt", content: "ok" }); return "first-ran"',
+          }),
+        },
+        {
+          type: 'tool-call',
+          toolName: 'run_js',
+          toolCallId: 'c-second',
+          input: JSON.stringify({
+            reason: 'build',
+            code: 'await tools.write({ path: "second.txt", content: "should-not-exist" }); return "second-ran"',
+          }),
+        },
+        {
+          type: 'finish',
+          finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+          usage: {
+            inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 4, text: 0, reasoning: 4 },
+          },
+        },
+      ]);
+    }
+
+    if (step === 1) {
+      // 校验第 0 轮两个 tool_call_id 均收到对应 tool-result，且第 2 个明确提示被拒绝
+      const serialized = JSON.stringify(request.prompt);
+      assert.match(serialized, /first-ran/);
+      assert.ok(serialized.includes(PARALLEL_RUN_JS_REJECTED_MESSAGE));
+      return makeModelStream([
+        { type: 'stream-start', warnings: [] },
+        {
+          type: 'tool-call',
+          toolName: 'run_js',
+          toolCallId: 'c-next-step',
+          input: JSON.stringify({
+            reason: 'build',
+            code: 'await tools.write({ path: "step1.txt", content: "ok" }); return "step1-ran"',
+          }),
+        },
+        {
+          type: 'finish',
+          finishReason: { unified: 'tool-calls', raw: 'tool-calls' },
+          usage: {
+            inputTokens: { total: 12, noCache: 2, cacheRead: 10, cacheWrite: 0 },
+            outputTokens: { total: 3, text: 0, reasoning: 3 },
+          },
+        },
+      ]);
+    }
+
+    return makeModelStream([
+      { type: 'stream-start', warnings: [] },
+      { type: 'text-start', id: 't-done' },
+      { type: 'text-delta', id: 't-done', delta: 'single-call-ok' },
+      { type: 'text-end', id: 't-done' },
+      {
+        type: 'finish',
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 14, noCache: 2, cacheRead: 12, cacheWrite: 0 },
+          outputTokens: { total: 2, text: 2, reasoning: 0 },
+        },
+      },
+    ]);
+  });
+
+  const result = await runAgent({
+    cwd,
+    prompt: 'Verify single run_js per step',
+    maxSteps: 4,
+    eventBus: bus,
+    compaction: { enabled: false },
+  });
+
+  assert.equal(result.finalText, 'single-call-ok');
+  assert.equal(existsSync(join(cwd, 'first.txt')), true);
+  assert.equal(existsSync(join(cwd, 'second.txt')), false);
+  assert.equal(existsSync(join(cwd, 'step1.txt')), true);
+  assert.equal(result.totalToolCalls, 3);
+  assert.equal(result.toolErrors, 1);
+  assert.deepEqual(
+    result.toolCalls.map((c) => ({ step: c.step, ok: c.ok, error: c.error })),
+    [
+      { step: 0, ok: true, error: undefined },
+      { step: 0, ok: false, error: 'Parallel run_js calls are disabled' },
+      { step: 1, ok: true, error: undefined },
+    ]
+  );
 });

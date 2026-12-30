@@ -6,6 +6,7 @@ import type {
   AgentRunResult,
   AgentRuntime,
   AgentRuntimeOptions,
+  ModelProviderOptions,
   RunAgentOptions,
   StreamConsumer,
 } from './contract/index.ts';
@@ -49,7 +50,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         )
       : undefined;
 
+  // Code-Mode 仅暴露唯一工具 run_js，脚本内部可用 Promise.all 并发，因此协议层固定关闭并发工具调用
   const resolvedModel = await resolveSessionModel(options.model, {
+    parallelToolCalls: false,
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options.thinkingBudget !== undefined ? { thinkingBudget: options.thinkingBudget } : {}),
     ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
@@ -64,6 +67,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     resolvedModel.defaultCallOptions.reasoningEffort === 'high'
       ? modelExec
       : resolvedModel.toExecutionConfig({ reasoningEffort: 'high' });
+  const compactProviderOptions = stripToolProviderOptions(modelExec.providerOptions);
+  const pairProviderOptions = stripToolProviderOptions(pairModelExec.providerOptions);
 
   const detachContext = context.attach(eventBus);
 
@@ -96,13 +101,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     new AiSdkCompactionProducer({
       model: modelExec.languageModel,
       preserveReasoning: modelExec.preserveReasoning,
-      ...(modelExec.providerOptions !== undefined
-        ? { providerOptions: modelExec.providerOptions }
-        : {}),
+      ...(compactProviderOptions !== undefined ? { providerOptions: compactProviderOptions } : {}),
       pairModel: pairModelExec.languageModel,
-      ...(pairModelExec.providerOptions !== undefined
-        ? { pairProviderOptions: pairModelExec.providerOptions }
-        : {}),
+      ...(pairProviderOptions !== undefined ? { pairProviderOptions } : {}),
     });
   const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
   const defaultReserve = Math.min(
@@ -159,4 +160,25 @@ export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult
   } finally {
     await runtime.close();
   }
+}
+
+/** 剥离仅适用于工具调用请求的厂商扩展选项（如 `parallelToolCalls`），避免无工具压缩请求被严格端点拒绝。 */
+function stripToolProviderOptions(
+  providerOptions: ModelProviderOptions | undefined
+): ModelProviderOptions | undefined {
+  if (!providerOptions) return undefined;
+  const cleaned: Record<string, unknown> = {};
+  for (const [provider, rawOpts] of Object.entries(providerOptions)) {
+    if (!rawOpts || typeof rawOpts !== 'object') {
+      cleaned[provider] = rawOpts;
+      continue;
+    }
+    const copy = { ...(rawOpts as Record<string, unknown>) };
+    if (provider === 'openai') delete copy.parallelToolCalls;
+    if (provider === 'anthropic') delete copy.disableParallelToolUse;
+    if (Object.keys(copy).length > 0) {
+      cleaned[provider] = copy;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? (cleaned as ModelProviderOptions) : undefined;
 }

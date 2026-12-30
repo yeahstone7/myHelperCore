@@ -31,8 +31,9 @@ import {
 export async function createBaseSession(options: AgentSessionOptions): Promise<AgentSession> {
   const { cwd, maxSteps = 40, verbose = false, streamConsumer, features } = options;
 
-  // 1. 解析标准模型、收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅
+  // 1. 解析标准模型、收集特性领域工具，组装 4 工具 + 领域工具 Schema 并绑定上下文订阅（对照组保持并发工具调用）
   const resolvedModel = await resolveSessionModel(options.model, {
+    parallelToolCalls: true,
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options.thinkingBudget !== undefined ? { thinkingBudget: options.thinkingBudget } : {}),
     ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),

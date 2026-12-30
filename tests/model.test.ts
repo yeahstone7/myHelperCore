@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -11,6 +13,7 @@ import type {
 } from '../src/core/contract/index.ts';
 import { stripReasoningPartsFromMessages } from '../src/core/producer/agent-loop.ts';
 import {
+  applyParallelToolCallsToBody,
   BaseModel,
   BaseProvider,
   buildCloudProviderOptions,
@@ -134,6 +137,7 @@ test('default model resolves to Kimi Code k3.2-flash with high reasoning effort,
   assert.equal(defaultModel.protocol, 'openai-compatible');
   assert.equal(defaultModel.defaultCallOptions.reasoningEffort, 'high');
   assert.equal(defaultModel.defaultCallOptions.preserveReasoning, false);
+  assert.equal(defaultModel.defaultCallOptions.parallelToolCalls, false);
   assert.equal(defaultModel.toExecutionConfig().preserveReasoning, false);
   assert.equal(defaultModel.limits.contextWindow, 1_048_576);
   assert.deepEqual(defaultModel.capabilities.reasoningEfforts, ['low', 'high', 'max']);
@@ -296,6 +300,36 @@ test('CloudProvider resolves live catalog models, normalizes reasoning effort, a
       { thinkingBudget: 8192 }
     ),
     { google: { thinkingConfig: { thinkingBudget: 8192, includeThoughts: true } } }
+  );
+
+  // 关闭并发工具调用在 OpenAI / Anthropic 上均生效（即使模型不支持思考或未传 reasoningEffort）
+  assert.deepEqual(
+    buildCloudProviderOptions(
+      { providerId: 'openai', protocol: 'openai', supportsReasoning: true },
+      { reasoningEffort: 'high', parallelToolCalls: false }
+    ),
+    { openai: { reasoningEffort: 'high', parallelToolCalls: false } }
+  );
+  assert.deepEqual(
+    buildCloudProviderOptions(
+      { providerId: 'openai', protocol: 'openai', supportsReasoning: false },
+      { parallelToolCalls: false }
+    ),
+    { openai: { parallelToolCalls: false } }
+  );
+  assert.deepEqual(
+    buildCloudProviderOptions(
+      { providerId: 'anthropic', protocol: 'anthropic', supportsReasoning: true },
+      { reasoningEffort: 'high', parallelToolCalls: false }
+    ),
+    { anthropic: { thinking: { type: 'enabled', budgetTokens: 20_480 }, disableParallelToolUse: true } }
+  );
+  assert.deepEqual(
+    buildCloudProviderOptions(
+      { providerId: 'anthropic', protocol: 'anthropic', supportsReasoning: false },
+      { parallelToolCalls: false }
+    ),
+    { anthropic: { disableParallelToolUse: true } }
   );
 });
 
@@ -565,4 +599,70 @@ test('preserveReasoning pruning applies by default only to Kimi K3.2 Flash and u
   assert.ok(Array.isArray(assistantSdk.content));
   assert.deepEqual(assistantSdk.content, [{ type: 'text', text: 'visible answer' }]);
   assert.equal((sdkMessages[1]!.content as unknown[]).length, 2);
+});
+
+test('parallelToolCalls=false injects parallel_tool_calls:false only when tools are present on OpenAI-compatible wire requests', async (t) => {
+  // 1. 纯函数边界：仅在 parallelToolCalls=false 且 tools 非空时注入，不篡改入参且不污染无工具请求
+  const withTools = { model: 'qwen', tools: [{ type: 'function', function: { name: 'run_js' } }] };
+  const injected = applyParallelToolCallsToBody(withTools, false);
+  assert.equal(injected.parallel_tool_calls, false);
+  assert.equal('parallel_tool_calls' in withTools, false);
+
+  const withoutTools = { model: 'qwen', messages: [{ role: 'user', content: 'compact' }] };
+  assert.equal('parallel_tool_calls' in applyParallelToolCallsToBody(withoutTools, false), false);
+  assert.equal('parallel_tool_calls' in applyParallelToolCallsToBody(withTools, true), false);
+  assert.equal('parallel_tool_calls' in applyParallelToolCallsToBody(withTools, undefined), false);
+
+  // 2. 端到端校验 LocalModel（含无自定义 transformer 的 Ollama）发往 /v1/chat/completions 的真实 JSON 请求体
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-test',
+          object: 'chat.completion',
+          created: 1,
+          model: 'qwen4',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const port = (server.address() as AddressInfo).port;
+
+  const ollama = new OllamaProvider({
+    baseURL: `http://127.0.0.1:${port}`,
+    staticModels: ['qwen4'],
+  });
+  const model = ollama.getModelSync('qwen4', { parallelToolCalls: false });
+  const lm = model.getLanguageModel() as typeof localModel;
+
+  // 带 tools 的调用必须携带 parallel_tool_calls: false
+  await lm.doGenerate({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    tools: [
+      {
+        type: 'function',
+        name: 'run_js',
+        description: 'run js',
+        inputSchema: { type: 'object', properties: { code: { type: 'string' } } },
+      },
+    ],
+  });
+  // 不带 tools 的调用（如压缩摘要）绝不能携带 parallel_tool_calls
+  await lm.doGenerate({
+    prompt: [{ role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
+  });
+
+  assert.equal(capturedBodies.length, 2);
+  assert.equal(capturedBodies[0]!.parallel_tool_calls, false);
+  assert.equal('parallel_tool_calls' in capturedBodies[1]!, false);
 });

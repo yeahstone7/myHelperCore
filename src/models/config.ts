@@ -10,6 +10,7 @@ const callOptionsSchema = z
     thinkingBudget: z.number().int().positive().optional(),
     maxOutputTokens: z.number().int().positive().optional(),
     preserveReasoning: z.boolean().optional(),
+    parallelToolCalls: z.boolean().optional(),
   })
   .strict();
 

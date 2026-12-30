@@ -32,6 +32,7 @@ function buildCodeModeSystemPrompt(options: CodeModeContextOptions): string {
     'You are a coding assistant running inside myHelper.',
     'CRITICAL: Your ONLY registered tool is `run_js`. NEVER call `tools.read`, `tools.write`, `tools.edit`, `tools.bash`, `read`, `write`, `edit`, or `bash` directly as tool names.',
     'Every action MUST be executed by calling `run_js({ reason, code })`, passing the JavaScript body of an async function (use `await` and `return`, no Markdown fences).',
+    'Emit AT MOST ONE `run_js` tool call per turn. NEVER issue multiple parallel `run_js` tool calls in the same turn — run independent reads/queries concurrently inside ONE `run_js` script using `Promise.all(...)`.',
     'Before each `run_js` call, ALWAYS set `reason` to evaluate the previous turn honestly: `"explore"` (no concrete conclusion yet or initial discovery — need further investigation), `"fix"` (the previous turn introduced a problem or an earlier problem remains unresolved), or `"build"` (optimistic with a clear path forward, actively advancing toward the goal).',
     'Each `run_js` call runs in a fresh QuickJS WASM sandbox with fresh globals; workspace files persist. Standard ECMAScript is available; no Node imports, `require`, `process`, timers, or `fetch`.',
     'NEVER declare a local variable named `tools` (e.g. `const tools = ...` or `const [..., tools] = ...`); doing so shadows the global `tools` object in a JS TDZ and throws `ReferenceError: tools is not initialized`.',

@@ -234,7 +234,24 @@ export function cleanCallOptions(options?: ModelCallOptions): ModelCallOptions {
   if (options.thinkingBudget !== undefined) result.thinkingBudget = options.thinkingBudget;
   if (options.maxOutputTokens !== undefined) result.maxOutputTokens = options.maxOutputTokens;
   if (options.preserveReasoning !== undefined) result.preserveReasoning = options.preserveReasoning;
+  if (options.parallelToolCalls !== undefined) result.parallelToolCalls = options.parallelToolCalls;
   return result;
+}
+
+/** 在包含工具声明的 OpenAI 兼容请求体中按需注入 `parallel_tool_calls: false`（无 `tools` 时绝不注入，避免严格服务端报错）。 */
+export function applyParallelToolCallsToBody(
+  args: Record<string, unknown>,
+  parallelToolCalls: boolean | undefined
+): Record<string, unknown> {
+  if (
+    parallelToolCalls !== false ||
+    !Array.isArray(args.tools) ||
+    args.tools.length === 0 ||
+    args.parallel_tool_calls !== undefined
+  ) {
+    return args;
+  }
+  return { ...args, parallel_tool_calls: false };
 }
 
 /** 从 OpenAI 兼容请求体中剥离历史 assistant 消息的 `reasoning_content` / `reasoning` 字段（不修改入参原对象）。 */
@@ -262,6 +279,7 @@ function hasDefinedOverride(overrides?: ModelCallOptions): boolean {
     overrides.reasoningEffort !== undefined ||
     overrides.thinkingBudget !== undefined ||
     overrides.maxOutputTokens !== undefined ||
-    overrides.preserveReasoning !== undefined
+    overrides.preserveReasoning !== undefined ||
+    overrides.parallelToolCalls !== undefined
   );
 }

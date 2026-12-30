@@ -20,6 +20,10 @@ import type { RunJsConsumerOptions } from './type/consumer.ts';
 export const SINGLE_TOOL_CALL_HINT =
   '<hint>Only 1 tool was called in this `run_js`. Batch independent calls or sequential steps that do not need your judgment in between into one script; use a single-tool turn only when you must inspect this output before deciding the next step.</hint>';
 
+/** 当模型在同一推理轮次内并发发出第 2 次及以上的 `run_js` 工具调用时，拒绝执行并返回的明确提示。 */
+export const PARALLEL_RUN_JS_REJECTED_MESSAGE =
+  'Error: Parallel `run_js` tool calls are disabled. Only the first `run_js` call in a turn is executed; this extra call was NOT executed. Combine independent operations inside a single `run_js` script using `Promise.all(...)`.';
+
 /**
  * `run_js` 代码执行消费者：持有 QuickJS WASM 沙箱运行器生命周期，
  * 专门消费模型产出的 `run_js` 工具调用并在隔离沙箱中执行脚本；
@@ -34,6 +38,9 @@ export class RunJsConsumer implements StreamConsumer {
   private readonly sessionTag: string;
   private currentStep = 0;
   private callSeq = 0;
+  /** 当前推理轮次内已接收到的合法 `run_js` 调用次数（用于拦截同轮并发多余调用）。 */
+  private stepCallCount = 0;
+  private explicitStepSynced = false;
 
   /** 初始化沙箱运行器（放宽至 512 KiB 原始捕获以支撑无损落盘）与内部串行工具调用消费者。 */
   constructor(options: RunJsConsumerOptions) {
@@ -53,14 +60,22 @@ export class RunJsConsumer implements StreamConsumer {
     });
   }
 
-  /** 在每轮推理开始前记录全局轮次号并将急停信号透传给内部 ToolCallConsumer。 */
+  /** 在每轮推理开始前记录全局轮次号、重置步内调用计数并将急停信号透传给内部 ToolCallConsumer。 */
   beginStep(step: number, signal?: AbortSignal): void {
     this.currentStep = step;
+    this.stepCallCount = 0;
+    this.explicitStepSynced = true;
     this.delegate.beginStep(step, signal);
   }
 
-  /** 消费流式事件并转交内部 ToolCallConsumer 处理合法的 `run_js` 调用。 */
+  /** 消费流式事件：同步未显式调用 beginStep 时的轮次边界并转交内部 ToolCallConsumer 处理 `run_js` 调用。 */
   consume(chunk: StreamChunk): Promise<void> {
+    if (chunk.type === 'start-step') {
+      if (!this.explicitStepSynced) {
+        this.stepCallCount = 0;
+      }
+      this.explicitStepSynced = false;
+    }
     return this.delegate.consume(chunk);
   }
 
@@ -83,8 +98,19 @@ export class RunJsConsumer implements StreamConsumer {
       throw new Error(`Unexpected tool: ${call.toolName}`);
     }
 
-    // 解析参数并校验超时（非法值回退默认 60 秒），透传急停信号支持毫秒级终止沙箱与子进程
+    // 解析参数并在同一轮内存在第 2+ 次并发 `run_js` 调用时直接拒绝执行，避免冗余沙箱执行与步界混乱
     const { reason, code, timeout } = runJsArgsSchema.parse(call.input);
+    const callIndexInStep = this.stepCallCount++;
+    if (callIndexInStep >= 1) {
+      return {
+        output: PARALLEL_RUN_JS_REJECTED_MESSAGE,
+        ok: false,
+        error: 'Parallel run_js calls are disabled',
+        durationMs: 0,
+        reason,
+      };
+    }
+
     const isValidTimeout = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
     const timeoutSec = isValidTimeout ? timeout : 60;
     const res = await this.runner.run(code, timeoutSec, signal);

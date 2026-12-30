@@ -146,6 +146,7 @@ function resolveDefaultSelection(env: NodeJS.ProcessEnv = process.env): {
     ref,
     callOptions: cleanCallOptions({
       reasoningEffort,
+      parallelToolCalls: false,
       ...(thinkingBudget !== undefined ? { thinkingBudget } : {}),
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       ...(preserveReasoning !== undefined ? { preserveReasoning } : {}),
@@ -190,18 +191,24 @@ export async function resolveSessionModel(
   const hasOverrides = Object.keys(cleanOverrides).length > 0;
 
   if (!modelInput) {
-    return hasOverrides ? defaultModel.withOptions(cleanOverrides) : defaultModel;
+    return hasOverrides && !overridesMatchDefaults(defaultModel.defaultCallOptions, cleanOverrides)
+      ? defaultModel.withOptions(cleanOverrides)
+      : defaultModel;
   }
 
   if (typeof modelInput !== 'string') {
-    return hasOverrides ? modelInput.withOptions(cleanOverrides) : modelInput;
+    return hasOverrides && !overridesMatchDefaults(modelInput.defaultCallOptions, cleanOverrides)
+      ? modelInput.withOptions(cleanOverrides)
+      : modelInput;
   }
 
   // 若引用指向与 defaultModel 相同的规范模型 ID，直接复用 defaultModel 保持缓存与测试拦截一致
   const parsed = parseModelRef(modelInput, DEFAULT_PROVIDER_ID);
   const canonicalFullId = `${defaultModelRegistry.resolveProviderId(parsed.providerId)}/${parsed.modelId}`;
   if (canonicalFullId === defaultModel.fullId) {
-    return hasOverrides ? defaultModel.withOptions(cleanOverrides) : defaultModel;
+    return hasOverrides && !overridesMatchDefaults(defaultModel.defaultCallOptions, cleanOverrides)
+      ? defaultModel.withOptions(cleanOverrides)
+      : defaultModel;
   }
 
   const mergedOverrides = cleanCallOptions({
@@ -209,6 +216,19 @@ export async function resolveSessionModel(
     ...cleanOverrides,
   });
   return defaultModelRegistry.resolveModel(modelInput, mergedOverrides);
+}
+
+/** 判断调用方传入的覆盖项是否与模型当前默认调用选项完全一致（避免无意义克隆破坏底层模型实例复用）。 */
+function overridesMatchDefaults(
+  defaults: ModelCallOptions,
+  overrides: ModelCallOptions
+): boolean {
+  for (const [key, value] of Object.entries(overrides)) {
+    if (defaults[key as keyof ModelCallOptions] !== value) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** 解析环境变量中的正整数配置，缺失或非法时回退默认值。 */

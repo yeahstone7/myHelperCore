@@ -2,6 +2,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { LanguageModel } from 'ai';
 import type { ModelCallOptions } from '../../core/contract/index.ts';
 import {
+  applyParallelToolCallsToBody,
   BaseModel,
   BaseProvider,
   cleanCallOptions,
@@ -59,19 +60,21 @@ export class LocalModel extends BaseModel {
   protected createLanguageModel(callOptions: ModelCallOptions): LanguageModel {
     const transform = this.runtime.transformRequestBody;
     const stripReasoning = callOptions.preserveReasoning === false;
+    const disableParallelTools = callOptions.parallelToolCalls === false;
     const client = createOpenAICompatible({
       name: this.runtime.providerId,
       baseURL: this.runtime.baseURL,
       apiKey: this.runtime.apiKey || 'local-no-key',
       ...(this.runtime.headers ? { headers: this.runtime.headers } : {}),
       includeUsage: true,
-      ...(transform || stripReasoning
+      ...(transform || stripReasoning || disableParallelTools
         ? {
             transformRequestBody: (args) => {
               const sanitized = stripReasoning
                 ? stripAssistantReasoningFromBody(args as Record<string, unknown>)
                 : (args as Record<string, unknown>);
-              return transform ? transform(sanitized, callOptions) : sanitized;
+              const transformed = transform ? transform(sanitized, callOptions) : sanitized;
+              return applyParallelToolCallsToBody(transformed, callOptions.parallelToolCalls);
             },
           }
         : {}),

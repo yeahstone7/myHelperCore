@@ -58,6 +58,8 @@ export interface ModelCallOptions {
   maxOutputTokens?: number;
   /** 可选：是否在多轮请求中向服务端回传历史 assistant 的思维链（reasoning_content），默认 true。 */
   preserveReasoning?: boolean;
+  /** 可选：是否允许模型在单轮推理中并发发起多个工具调用；传 false 时在协议层下发关闭标记（如 parallel_tool_calls: false）。 */
+  parallelToolCalls?: boolean;
 }
 
 /** 可序列化的标准模型元信息快照（用于事件记录、CLI/TUI 展示与配置诊断）。 */

@@ -1,4 +1,5 @@
 export {
+  applyParallelToolCallsToBody,
   BaseModel,
   BaseProvider,
   clampThinkingBudget,
