@@ -226,13 +226,19 @@ export class SnippetContext implements AgentContext {
 
     const { summaryId, summary, reason, strategy, removedSnippetIds } = event.payload;
     const removedSet = new Set(removedSnippetIds);
+    const isPair = reason === 'pair';
+    const pairSteps = isPair ? extractPairStepRange(summaryId) : undefined;
     const summarySnippet: BlockSnippet = {
       id: summaryId,
       kind: 'block',
       slot: 'timeline',
-      tag: 'summary',
-      attrs: { reason, strategy },
-      content: `${COMPACTION_HANDOFF_HEADER}\n\n${summary}`,
+      tag: isPair ? 'pair_tip' : 'summary',
+      attrs: {
+        reason,
+        strategy,
+        ...(pairSteps ? { steps: pairSteps } : {}),
+      },
+      content: `${isPair ? PAIR_COMPACTION_HANDOFF_HEADER : COMPACTION_HANDOFF_HEADER}\n\n${summary}`,
       createdAt: event.timestamp,
       source: event.source,
     };
@@ -281,6 +287,17 @@ export class SnippetContext implements AgentContext {
 
 const COMPACTION_HANDOFF_HEADER =
   'Earlier conversation history was compacted into the checkpoint summary below. Continue seamlessly from this state without repeating already completed work.';
+
+const PAIR_COMPACTION_HANDOFF_HEADER =
+  'A resolved error-fix loop was compacted into the concise tip below. Follow the tip to avoid repeating the mistake and keep the persisted workspace changes in mind.';
+
+/** 从 `context:pair:<start>-<end>` 形式的摘要块 ID 中提取步数区间标签。 */
+function extractPairStepRange(summaryId: string): string | undefined {
+  const prefix = 'context:pair:';
+  if (!summaryId.startsWith(prefix)) return undefined;
+  const range = summaryId.slice(prefix.length).trim();
+  return /^\d+-\d+$/.test(range) ? range : undefined;
+}
 
 /** 将二选一的 prompt 或 messages 归一化为独立的 ModelMessage 数组副本，供发射 user.message 事件使用。 */
 export function normalizePromptInput(input: AgentPromptInput): ModelMessage[] {

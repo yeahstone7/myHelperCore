@@ -6,6 +6,10 @@ export interface AiSdkCompactionProducerOptions {
   model: LanguageModel;
   /** 可选：透传给 `generateText` 的原生厂商扩展选项（保证 Fork 压缩与主请求一致）。 */
   providerOptions?: ModelProviderOptions;
+  /** 可选：专用于突变 Pair 局部压缩的模型实例（如固定为 `reasoningEffort: 'high'`）；省略时复用 `model`。 */
+  pairModel?: LanguageModel;
+  /** 可选：专用于突变 Pair 局部压缩的厂商扩展选项；省略时复用 `providerOptions`。 */
+  pairProviderOptions?: ModelProviderOptions;
   /** 可选：Fork 压缩时是否与主推理一致保留历史 assistant 思考内容，默认 true。 */
   preserveReasoning?: boolean;
   /** 写入上下文的摘要块唯一标识，默认 `context:summary`。 */

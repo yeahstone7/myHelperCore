@@ -125,15 +125,38 @@ export interface ToolTraceArchive {
 }
 
 /**
+ * 一组闭合的“负向突变 → 正向突变”排错区间（Pair）：
+ * - 负向突变点：正常态（`ok=true` 且 `reason` 为 `explore`/`build`）进入异常态（`ok=false` 或 `reason='fix'`）；
+ *   - 由 `ok=false` 触发时左边界为报错当步；由 `reason='fix'` 触发时左边界为 `fix` 前一步；
+ * - 正向突变点：异常态恢复回正常态，右边界为恢复步之前最后一个异常步（不含正向恢复步本身）。
+ */
+export interface ToolTracePair {
+  /** 待压缩区间的起始轮次编号（含）。 */
+  startStep: number;
+  /** 待压缩区间的结束轮次编号（含）。 */
+  endStep: number;
+  /** 触发负向突变的轮次编号（报错当步或首个 fix 步）。 */
+  negativeStep: number;
+  /** 触发负向突变的原因类型：工具直接报错（error）或模型自评修复（fix）。 */
+  negativeTrigger: 'error' | 'fix';
+  /** 触发正向恢复使该 Pair 闭合的轮次编号（不包含在待压缩区间内）。 */
+  positiveStep: number;
+  /** 归属 `[startStep, endStep]` 压缩区间内的工具调用轨迹条目。 */
+  entries: readonly ToolTraceEntry[];
+}
+
+/**
  * 上下文层维护的独立 `toolTrace` 只读快照：
  * - `current`：当前活跃（尚未被压缩折叠）窗口的工具调用轨迹；
  * - `archives`：历次上下文压缩前保存的历史归档快照（压缩后仍完整可查）；
- * - `all`：跨压缩窗口按执行先后顺序展开的全量工具调用轨迹。
+ * - `all`：跨压缩窗口按执行先后顺序展开的全量工具调用轨迹；
+ * - `closedPairs`：当前活跃窗口中已闭合且尚未被压缩的负向/正向突变 Pair 列表。
  */
 export interface ToolTraceSnapshot {
   readonly current: readonly ToolTraceEntry[];
   readonly archives: readonly ToolTraceArchive[];
   readonly all: readonly ToolTraceEntry[];
+  readonly closedPairs: readonly ToolTracePair[];
 }
 
 /**

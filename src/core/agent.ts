@@ -59,6 +59,11 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   });
   const modelExec = resolvedModel.toExecutionConfig();
   const modelDescriptor = resolvedModel.toDescriptor();
+  // Pair 局部压缩固定使用 reasoningEffort='high' 的同模型配置（默认已是 high 时复用同一底层实例）
+  const pairModelExec =
+    resolvedModel.defaultCallOptions.reasoningEffort === 'high'
+      ? modelExec
+      : resolvedModel.toExecutionConfig({ reasoningEffort: 'high' });
 
   const detachContext = context.attach(eventBus);
 
@@ -94,6 +99,10 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ...(modelExec.providerOptions !== undefined
         ? { providerOptions: modelExec.providerOptions }
         : {}),
+      pairModel: pairModelExec.languageModel,
+      ...(pairModelExec.providerOptions !== undefined
+        ? { pairProviderOptions: pairModelExec.providerOptions }
+        : {}),
     });
   const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
   const defaultReserve = Math.min(
@@ -102,6 +111,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   );
   const compaction = {
     enabled: options.compaction?.enabled ?? true,
+    ...(options.compaction?.pairCompaction !== undefined
+      ? { pairCompaction: options.compaction.pairCompaction }
+      : {}),
     contextWindow,
     reserveTokens: options.compaction?.reserveTokens ?? defaultReserve,
   };

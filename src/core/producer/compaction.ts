@@ -7,6 +7,7 @@ import type {
   ContextSnippet,
   EventBus,
   ModelProviderOptions,
+  ToolTracePair,
 } from '../contract/index.ts';
 import type {
   AiSdkCompactionProducerOptions,
@@ -14,42 +15,52 @@ import type {
 } from './type/compaction.ts';
 import { stripReasoningPartsFromMessages } from './agent-loop.ts';
 
-/** 默认写入上下文的压缩摘要块 ID（跨多次压缩幂等覆盖更新）。 */
+/** 默认写入上下文的全量压缩摘要块 ID（跨多次压缩幂等覆盖更新）。 */
 export const DEFAULT_SUMMARY_SNIPPET_ID = 'context:summary';
+/** 突变 Pair 局部压缩生成的原位 Tip 块 ID 前缀（格式 `context:pair:<start>-<end>`）。 */
+export const PAIR_SUMMARY_SNIPPET_PREFIX = 'context:pair:';
 const DEFAULT_MAX_FALLBACK_CHARS = 60_000;
 const MAX_SERIALIZED_ITEM_CHARS = 6_000;
 
 /**
  * 独立上下文压缩生产器（基于 Vercel AI SDK `generateText`）：
- * 优先走 Cache-Safe Fork（原封不动复用当前冻结热前缀 `instructions + tools + messages`，
- * 仅在尾部追加 `<compact_request>` 并设 `toolChoice: 'none'`，让压缩调用自身直接吃满 KV Cache）；
- * 若 Fork 因已超窗或后端不兼容失败，自动降级为独立摘要请求兜底，最终发射 `context.compacted` 领域事件。
+ * - 全量压缩优先走 Cache-Safe Fork（复用热前缀吃满 KV Cache），失败时自动降级独立摘要；
+ * - 突变 Pair 局部压缩使用专属高思考强度模型（`pairModel` / `high`），仅针对负向→正向闭环轮次生成结构化避坑 Tip 并原位替换，
+ *   最终统一发射 `context.compacted` 领域事件。
  */
 export class AiSdkCompactionProducer implements CompactionProducer {
   private readonly model: LanguageModel;
   private readonly providerOptions?: ModelProviderOptions;
+  private readonly pairModel: LanguageModel;
+  private readonly pairProviderOptions?: ModelProviderOptions;
   private readonly preserveReasoning: boolean;
   private readonly summaryId: string;
   private readonly maxFallbackChars: number;
 
-  /** 初始化压缩生产器，绑定底层模型与摘要块配置。 */
+  /** 初始化压缩生产器，绑定全量压缩模型与可选的 Pair 专属高思考强度模型。 */
   constructor(options: AiSdkCompactionProducerOptions) {
     this.model = options.model;
     this.providerOptions = options.providerOptions;
+    this.pairModel = options.pairModel ?? options.model;
+    this.pairProviderOptions = options.pairProviderOptions ?? options.providerOptions;
     this.preserveReasoning = options.preserveReasoning !== false;
     this.summaryId = options.summaryId ?? DEFAULT_SUMMARY_SNIPPET_ID;
     this.maxFallbackChars = options.maxFallbackChars ?? DEFAULT_MAX_FALLBACK_CHARS;
   }
 
   /**
-   * 公开主入口：对当前上下文执行一次压缩并在完成后发射 `context.compacted` 领域事件。
-   * 主流程：collectCollapsibleSnippets -> generateSummary (fork -> fallback standalone) -> emit(context.compacted)。
+   * 公开主入口：对当前上下文执行全量压缩或突变 Pair 局部压缩，并在完成后发射 `context.compacted` 领域事件。
+   * 主流程：dispatch(pair | full) -> collectSnippets -> generateSummary -> emit(context.compacted)。
    */
   async compact(
     context: AgentContext,
     eventBus: EventBus,
     options: CompactOptions = {}
   ): Promise<CompactionResult> {
+    if (options.reason === 'pair') {
+      return this.compactPair(context, eventBus, options);
+    }
+
     const reason = options.reason ?? 'manual';
     const beforeInputTokens = options.beforeInputTokens ?? 0;
     const collapsible = collectCollapsibleSnippets(context.getSnippets(), this.summaryId);
@@ -98,6 +109,78 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       removedCount: removedSnippetIds.length,
       beforeInputTokens,
       ...(generated.usage ? { usage: generated.usage } : {}),
+    };
+  }
+
+  /** 对单个已闭合的“负向→正向”突变 Pair 执行局部高思考压缩，原位替换为精炼避坑 Tip 块。 */
+  private async compactPair(
+    context: AgentContext,
+    eventBus: EventBus,
+    options: CompactOptions
+  ): Promise<CompactionResult> {
+    const beforeInputTokens = options.beforeInputTokens ?? 0;
+    const pair = options.pair;
+    if (!pair) {
+      return {
+        compacted: false,
+        removedCount: 0,
+        beforeInputTokens,
+        skippedReason: 'missing_pair',
+      };
+    }
+
+    const pairSnippets = collectPairSnippets(context.getSnippets(), pair);
+    if (pairSnippets.length === 0) {
+      return {
+        compacted: false,
+        removedCount: 0,
+        beforeInputTokens,
+        skippedReason: 'nothing_to_compact',
+      };
+    }
+
+    options.signal?.throwIfAborted();
+    const transcript = serializeSnippetsForFallback(pairSnippets, this.maxFallbackChars);
+    const result = await generateText({
+      model: this.pairModel,
+      system: PAIR_COMPACT_SYSTEM,
+      prompt: buildPairCompactPrompt(pair, transcript),
+      ...(this.pairProviderOptions ? { providerOptions: this.pairProviderOptions } : {}),
+      ...(options.signal ? { abortSignal: options.signal } : {}),
+    });
+
+    const summary = result.text.trim();
+    if (!summary) {
+      throw new Error('Pair compaction model returned an empty summary');
+    }
+
+    const summaryId = `${PAIR_SUMMARY_SNIPPET_PREFIX}${pair.startStep}-${pair.endStep}`;
+    const removedSnippetIds = pairSnippets.map((snippet) => snippet.id);
+
+    await eventBus.emit({
+      type: 'context.compacted',
+      source: 'producer',
+      ...(options.step !== undefined ? { step: options.step } : {}),
+      timestamp: Date.now(),
+      payload: {
+        summaryId,
+        summary,
+        reason: 'pair',
+        strategy: 'standalone',
+        removedSnippetIds,
+        beforeInputTokens,
+        ...(result.usage ? { usage: result.usage } : {}),
+      },
+    });
+
+    return {
+      compacted: true,
+      strategy: 'standalone',
+      summaryId,
+      summary,
+      removedCount: removedSnippetIds.length,
+      beforeInputTokens,
+      ...(result.usage ? { usage: result.usage } : {}),
     };
   }
 
@@ -158,7 +241,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
   }
 }
 
-/** 筛选本次可被折叠的历史时间线片段（仅含 message、turn 与旧 summary，严禁误删指令与活跃扩展块）。 */
+/** 筛选本次全量压缩可被折叠的历史时间线片段（含 message、turn、旧 summary 与已有 pair_tip，严禁误删指令与活跃扩展块）。 */
 function collectCollapsibleSnippets(
   snippets: readonly ContextSnippet[],
   summaryId: string
@@ -168,7 +251,19 @@ function collectCollapsibleSnippets(
       snippet.slot === 'timeline' &&
       (snippet.kind === 'message' ||
         snippet.kind === 'turn' ||
-        (snippet.kind === 'block' && snippet.id === summaryId))
+        (snippet.kind === 'block' &&
+          (snippet.id === summaryId || snippet.id.startsWith(PAIR_SUMMARY_SNIPPET_PREFIX))))
+  );
+}
+
+/** 筛选归属某个已闭合突变 Pair `[startStep, endStep]` 区间的原子 TurnSnippet 列表。 */
+function collectPairSnippets(
+  snippets: readonly ContextSnippet[],
+  pair: ToolTracePair
+): ContextSnippet[] {
+  return snippets.filter(
+    (snippet) =>
+      snippet.kind === 'turn' && snippet.step >= pair.startStep && snippet.step <= pair.endStep
   );
 }
 
@@ -269,5 +364,33 @@ function stringifyContent(value: unknown): string {
   }
 }
 
+/** 构造突变 Pair 局部压缩的用户提示词：附带该闭环区间的 toolTrace 信号与原始轮次切片。 */
+function buildPairCompactPrompt(pair: ToolTracePair, transcript: string): string {
+  const traceLines = pair.entries.map((entry) => {
+    const status = entry.ok ? 'ok' : `error: ${entry.error ?? 'failed'}`;
+    return `- step ${entry.step} (${entry.toolName}, reason=${entry.reason ?? 'unknown'}, ${status})`;
+  });
+
+  return [
+    `Compress the resolved error-fix loop covering steps ${pair.startStep}..${pair.endStep} (triggered by ${pair.negativeTrigger} at step ${pair.negativeStep}, recovered at step ${pair.positiveStep}).`,
+    '',
+    'Output ONLY these 3 concise sections (no preamble, preserve exact file paths, commands, and identifiers):',
+    '1. **What failed**: The concrete mistake, failing command, or error encountered.',
+    '2. **Tip / Fix**: The root cause and reusable rule (Don\'t X -> Do Y) so the agent does not repeat it.',
+    '3. **Persisted changes**: Any file edits, created files, or workspace state changes from these steps that still remain in effect (write "None" if no workspace changes survived).',
+    '',
+    '<pair_tool_trace>',
+    ...traceLines,
+    '</pair_tool_trace>',
+    '',
+    '<pair_turns>',
+    transcript,
+    '</pair_turns>',
+  ].join('\n');
+}
+
 const STANDALONE_COMPACT_SYSTEM =
   'You are a precise coding-session compaction engine. Output ONLY a concise, factual handoff summary that preserves exact file paths, symbol names, verified facts, constraints, and pending next steps.';
+
+const PAIR_COMPACT_SYSTEM =
+  'You are a surgical context-compaction engine for coding agents. Collapse a resolved error-fix loop into a minimal, high-signal tip while strictly preserving any surviving file edits or workspace changes.';

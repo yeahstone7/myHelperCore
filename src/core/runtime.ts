@@ -14,6 +14,7 @@ import type {
   ModelStepCompletedEvent,
   RuntimeInitialStats,
   StreamConsumer,
+  ToolTracePair,
   Unsubscribe,
 } from './contract/index.ts';
 import type { DefaultAgentRuntimeOptions } from './type/runtime.ts';
@@ -39,10 +40,14 @@ export class DefaultAgentRuntime implements AgentRuntime {
   private readonly producer: AgentProducer;
   private readonly compactor?: CompactionProducer;
   private readonly onClose?: () => Promise<void> | void;
-  /** 自动触发压缩的输入 Token 高水位阈值；未启用自动压缩时为 null。 */
+  /** 自动触发全量压缩的输入 Token 高水位阈值；未启用全量自动压缩时为 null。 */
   private readonly autoCompactTriggerTokens: number | null;
+  /** 是否在每步封箱后自动检测并局部压缩已闭合的负向/正向突变 Pair。 */
+  private readonly pairCompactionEnabled: boolean;
   private readonly unsubscribeCompaction: Unsubscribe;
   private readonly autoCompactionHooks = new Set<AutoCompactionHooks>();
+  /** 记录已尝试过局部压缩的 Pair 键（`start-end`），防止压缩失败或跳过时在后续轮次重复触发。 */
+  private readonly attemptedPairKeys = new Set<string>();
 
   private _closed = false;
   private closePromise: Promise<void> | null = null;
@@ -51,7 +56,7 @@ export class DefaultAgentRuntime implements AgentRuntime {
   private lastInputTokens = 0;
   private lastAutoCompactedStep = -1;
 
-  /** 绑定四层组件、可选压缩器与自动压缩阈值，并订阅单步完成事件跟踪输入 Token 水位。 */
+  /** 绑定四层组件、可选压缩器与自动压缩阈值，并订阅单步完成事件跟踪输入 Token 水位与突变 Pair。 */
   constructor(options: DefaultAgentRuntimeOptions) {
     this.bus = options.bus;
     this.context = options.context;
@@ -79,6 +84,8 @@ export class DefaultAgentRuntime implements AgentRuntime {
     const contextWindow = options.compaction?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
     const reserveTokens = options.compaction?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
     this.autoCompactTriggerTokens = autoEnabled ? Math.max(1, contextWindow - reserveTokens) : null;
+    this.pairCompactionEnabled =
+      Boolean(options.compactor) && (options.compaction?.pairCompaction ?? autoEnabled);
 
     this.unsubscribeCompaction = this.bus.on('model.step.completed', (event) =>
       this.onModelStepCompleted(event)
@@ -170,30 +177,79 @@ export class DefaultAgentRuntime implements AgentRuntime {
     return this.closePromise;
   }
 
-  /** 监听单步推理完成事件：刷新最新输入 Token 数并在超过高水位阈值时在同步屏障内自动压缩。 */
+  /** 监听单步推理完成事件：高水位时优先触发全量压缩，否则检查已闭合突变 Pair 并执行局部高思考压缩。 */
   private async onModelStepCompleted(event: ModelStepCompletedEvent): Promise<void> {
     const inputTokens = event.payload.usage.inputTokens ?? 0;
     this.lastInputTokens = inputTokens;
 
     if (
       !this.compactor ||
-      this.autoCompactTriggerTokens === null ||
       this._closed ||
       this.autoCompacting ||
-      this.activeRunSignal?.aborted ||
-      this.lastAutoCompactedStep === event.step ||
-      inputTokens < this.autoCompactTriggerTokens
+      this.activeRunSignal?.aborted
     ) {
       return;
     }
 
+    // 路径 1：达到高水位阈值时优先执行全量窗口压缩（涵盖所有旧轮次含已闭合 Pair）
+    if (
+      this.autoCompactTriggerTokens !== null &&
+      this.lastAutoCompactedStep !== event.step &&
+      inputTokens >= this.autoCompactTriggerTokens
+    ) {
+      await this.runAutoCompactionCycle(event.step, async () => {
+        this.lastAutoCompactedStep = event.step;
+        const result = await this.compactor!.compact(this.context, this.bus, {
+          reason: 'threshold',
+          beforeInputTokens: inputTokens,
+          step: event.step,
+          signal: this.activeRunSignal,
+        });
+        if (result.compacted) {
+          this.lastInputTokens = 0;
+        }
+        return result;
+      });
+      return;
+    }
+
+    // 路径 2：未达全量水位但发现新闭合的“负向→正向”突变 Pair 时，立即对其执行局部高思考压缩
+    if (!this.pairCompactionEnabled) return;
+    const pair = this.findPendingPairToCompact();
+    if (!pair) return;
+
+    const pairKey = formatPairKey(pair);
+    await this.runAutoCompactionCycle(event.step, async () => {
+      this.attemptedPairKeys.add(pairKey);
+      try {
+        return await this.compactor!.compact(this.context, this.bus, {
+          reason: 'pair',
+          pair,
+          beforeInputTokens: inputTokens,
+          step: event.step,
+          signal: this.activeRunSignal,
+        });
+      } catch (error) {
+        if (this.activeRunSignal?.aborted || isAbortError(error)) {
+          throw error;
+        }
+        // Pair 局部压缩失败时跳过并保留原上下文继续运行，绝不击垮主推理循环
+        return undefined;
+      }
+    });
+  }
+
+  /** 在自动压缩互斥锁与生命周期钩子保护下执行一次压缩动作，压缩前先向消费层同步压缩前 `toolTrace`。 */
+  private async runAutoCompactionCycle(
+    _step: number,
+    execute: () => Promise<CompactionResult | undefined>
+  ): Promise<void> {
     const hooks = [...this.autoCompactionHooks];
     if (hooks.some((hook) => hook.shouldRun && !hook.shouldRun())) {
       return;
     }
 
     this.autoCompacting = true;
-    this.lastAutoCompactedStep = event.step;
     let result: CompactionResult | undefined;
 
     try {
@@ -202,21 +258,19 @@ export class DefaultAgentRuntime implements AgentRuntime {
       }
       // 压缩执行前先将当前窗口的 toolTrace 快照同步给消费层，确保消费者能感知压缩前轨迹
       await this.consumer.consumeToolTrace?.(this.context.getToolTrace());
-      result = await this.compactor.compact(this.context, this.bus, {
-        reason: 'threshold',
-        beforeInputTokens: inputTokens,
-        step: event.step,
-        signal: this.activeRunSignal,
-      });
-      if (result.compacted) {
-        this.lastInputTokens = 0;
-      }
+      result = await execute();
     } finally {
       this.autoCompacting = false;
       for (let i = hooks.length - 1; i >= 0; i--) {
         await hooks[i]!.onEnd?.(result);
       }
     }
+  }
+
+  /** 从当前上下文 `toolTrace.closedPairs` 中挑选首个尚未尝试过局部压缩的闭合突变 Pair。 */
+  private findPendingPairToCompact(): ToolTracePair | undefined {
+    const { closedPairs } = this.context.getToolTrace();
+    return closedPairs.find((pair) => !this.attemptedPairKeys.has(formatPairKey(pair)));
   }
 
   /** 执行容器关闭的实际清理步骤（解绑事件、释放消费层与沙箱、执行上层卸载回调）。 */
@@ -240,4 +294,14 @@ export class DefaultAgentRuntime implements AgentRuntime {
 function readBaseInstructions(context: AgentContext): string {
   const snippet = context.getSnippets().find((s) => s.id === 'instruction:base');
   return snippet?.kind === 'instruction' ? snippet.content : '';
+}
+
+/** 生成用于去重防重试的突变 Pair 唯一键（`<startStep>-<endStep>`）。 */
+function formatPairKey(pair: ToolTracePair): string {
+  return `${pair.startStep}-${pair.endStep}`;
+}
+
+/** 判断异常是否属于标准 AbortError 取消异常。 */
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }

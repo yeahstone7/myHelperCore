@@ -1,7 +1,7 @@
 import type { LanguageModelUsage } from 'ai';
 import type { AgentRunResult } from './agent.ts';
 import type { StreamConsumer } from './consumer.ts';
-import type { AgentContext } from './context.ts';
+import type { AgentContext, ToolTracePair } from './context.ts';
 import type { CompactionReason, CompactionStrategy, EventBus } from './event.ts';
 
 /** 单次生产小循环的可选执行控制参数。 */
@@ -32,14 +32,18 @@ export interface CompactionConfig {
   contextWindow?: number;
   /** 预留给模型生成、摘要提示与安全裕量的 Token 数，默认 16384；当 inputTokens >= contextWindow - reserveTokens 时触发。 */
   reserveTokens?: number;
+  /** 是否启用基于 `toolTrace` 负向/正向突变 Pair 的在线局部压缩，默认跟随 `enabled`（即开启自动压缩时为 true）。 */
+  pairCompaction?: boolean;
 }
 
 /** 单次上下文压缩请求的入参选项。 */
 export interface CompactOptions {
-  /** 触发来源：达到阈值自动触发或用户手动触发，默认 'manual'。 */
+  /** 触发来源：达到阈值自动触发、用户手动触发，或突变 Pair 触发局部压缩，默认 'manual'。 */
   reason?: CompactionReason;
   /** 可选：用户通过 `/compact <focus>` 指定的重点保留方向。 */
   focus?: string;
+  /** 可选：当 `reason === 'pair'` 时指定要局部压缩的闭合突变 Pair 区间。 */
+  pair?: ToolTracePair;
   /** 触发前最近一步观测到的输入 Token 数（供事件审计记录）。 */
   beforeInputTokens?: number;
   /** 可选：触发本次自动压缩的推理轮次编号。 */

@@ -659,6 +659,7 @@ test('run_js enforces enum reason (explore|fix|build) and records full trajector
     prompt: 'Test reason trajectory',
     maxSteps: 6,
     eventBus: bus,
+    compaction: { enabled: false },
   });
 
   assert.equal(result.finalText, 'done');

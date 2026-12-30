@@ -3,6 +3,7 @@ import type {
   ToolCompletedEvent,
   ToolTraceArchive,
   ToolTraceEntry,
+  ToolTracePair,
   ToolTraceSnapshot,
 } from '../contract/index.ts';
 
@@ -120,9 +121,87 @@ export class ToolTrace {
       ...archives.flatMap((archive) => archive.entries),
       ...current,
     ];
+    const closedPairs = detectClosedToolTracePairs(this.currentEntries);
 
-    return { current, archives, all };
+    return { current, archives, all, closedPairs };
   }
+}
+
+/**
+ * 在有序工具调用轨迹中扫描所有已闭合的“负向突变 → 正向突变” Pair：
+ * - 正常态：`ok === true` 且 `reason` 为 `'explore'` 或 `'build'`；
+ * - 异常态：`ok === false` 或 `reason === 'fix'`；
+ * - 左边界规则：`ok === false` 取报错当步；`reason === 'fix'`（且上步正常）取 `fix` 前一步；
+ * - 右边界规则：异常态回到正常态时闭合，区间为 `[startStep, lastNegativeStep]`（不含正向恢复步）。
+ */
+export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): ToolTracePair[] {
+  const pairs: ToolTracePair[] = [];
+  let lastPositiveEntry: ToolTraceEntry | null = null;
+  let lastClosedEndStep = -1;
+  let openNegative: {
+    startStep: number;
+    negativeStep: number;
+    negativeTrigger: 'error' | 'fix';
+    lastNegativeStep: number;
+  } | null = null;
+
+  for (const entry of entries) {
+    if (isNegativeTraceEntry(entry)) {
+      if (openNegative === null) {
+        const isError = !entry.ok;
+        const canUsePrevPositive =
+          !isError && lastPositiveEntry !== null && lastPositiveEntry.step > lastClosedEndStep;
+        const startStep = canUsePrevPositive ? lastPositiveEntry!.step : entry.step;
+        openNegative = {
+          startStep,
+          negativeStep: entry.step,
+          negativeTrigger: isError ? 'error' : 'fix',
+          lastNegativeStep: entry.step,
+        };
+      } else {
+        openNegative.lastNegativeStep = entry.step;
+      }
+      continue;
+    }
+
+    if (!isPositiveTraceEntry(entry)) continue;
+
+    if (
+      openNegative !== null &&
+      openNegative.startStep <= openNegative.lastNegativeStep &&
+      openNegative.lastNegativeStep < entry.step
+    ) {
+      const startStep = openNegative.startStep;
+      const endStep = openNegative.lastNegativeStep;
+      const pairEntries = entries
+        .filter((item) => item.step >= startStep && item.step <= endStep)
+        .map((item) => ({ ...item }));
+      pairs.push({
+        startStep,
+        endStep,
+        negativeStep: openNegative.negativeStep,
+        negativeTrigger: openNegative.negativeTrigger,
+        positiveStep: entry.step,
+        entries: pairEntries,
+      });
+      lastClosedEndStep = endStep;
+      openNegative = null;
+    }
+
+    lastPositiveEntry = entry;
+  }
+
+  return pairs;
+}
+
+/** 判断轨迹条目是否属于异常态（工具报错或模型自评为 fix）。 */
+function isNegativeTraceEntry(entry: ToolTraceEntry): boolean {
+  return !entry.ok || entry.reason === 'fix';
+}
+
+/** 判断轨迹条目是否属于正常态（执行成功且模型自评为 explore 或 build）。 */
+function isPositiveTraceEntry(entry: ToolTraceEntry): boolean {
+  return entry.ok && (entry.reason === 'explore' || entry.reason === 'build');
 }
 
 /** 从被折叠的 Snippet ID 列表中解析出全部 `turn:<step>` 对应的轮次编号集合。 */

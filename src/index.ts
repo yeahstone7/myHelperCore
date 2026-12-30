@@ -228,11 +228,11 @@ async function runInteractiveLoop(
 ): Promise<void> {
   const session = await createAgentSession(options);
   const unsubCompact = session.bus.on('context.compacted', (event) => {
-    const { strategy, reason, removedSnippetIds, usage } = event.payload;
+    const { summaryId, strategy, reason, removedSnippetIds, usage } = event.payload;
     const inTok = usage?.inputTokens ?? 0;
     const cacheRead = usage?.inputTokenDetails?.cacheReadTokens ?? 0;
     console.error(
-      `[myHelper] context compacted (${strategy}, ${reason}, ${removedSnippetIds.length} snippets -> summary, in=${inTok}, cache=${cacheRead})`
+      `[myHelper] context compacted (${strategy}, ${reason}, ${removedSnippetIds.length} snippets -> ${summaryId}, in=${inTok}, cache=${cacheRead})`
     );
   });
   const rl = createInterface({ input: process.stdin, output: process.stderr });
