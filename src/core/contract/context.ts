@@ -126,20 +126,22 @@ export interface ToolTraceArchive {
 
 /**
  * 一组闭合的“负向突变 → 正向突变”排错区间（Pair）：
- * - 负向突变点：正常态（`ok=true` 且 `reason` 为 `explore`/`build`）进入异常态（`ok=false` 或 `reason='fix'`）；
- *   - 由 `ok=false` 触发时左边界为报错当步；由 `reason='fix'` 触发时左边界为 `fix` 前一步；
- * - 正向突变点：异常态恢复回正常态，右边界为恢复步之前最后一个异常步（不含正向恢复步本身）。
+ * - 负向突变点：正常态进入异常态（`ok=false` 或 `reason='fix'`），左边界 `startStep` 统一为该负向步本身（不误删前一步正常探索/构建工作）；
+ * - 若由 `reason='fix'` 触发，会附带 `precedingStep` 供压缩器只读参考引入问题的上下文；
+ * - 正向突变点：异常态恢复回正常态（`positiveStep`），右边界 `endStep` 为恢复步之前最后一个异常步（不含正向恢复步本身，`positiveStep` 仅作只读恢复参考）。
  */
 export interface ToolTracePair {
-  /** 待压缩区间的起始轮次编号（含）。 */
+  /** 待压缩移除区间的起始轮次编号（含，等于 `negativeStep`）。 */
   startStep: number;
-  /** 待压缩区间的结束轮次编号（含）。 */
+  /** 待压缩移除区间的结束轮次编号（含，等于正向恢复前最后一个异常步）。 */
   endStep: number;
   /** 触发负向突变的轮次编号（报错当步或首个 fix 步）。 */
   negativeStep: number;
   /** 触发负向突变的原因类型：工具直接报错（error）或模型自评修复（fix）。 */
   negativeTrigger: 'error' | 'fix';
-  /** 触发正向恢复使该 Pair 闭合的轮次编号（不包含在待压缩区间内）。 */
+  /** 可选：由 `fix` 触发时记录紧邻其前的一轮正常步编号（不删除，仅供压缩器只读参考问题来源）。 */
+  precedingStep?: number;
+  /** 触发正向恢复使该 Pair 闭合的轮次编号（不删除，仅供压缩器只读参考最终修复与验证结果）。 */
   positiveStep: number;
   /** 归属 `[startStep, endStep]` 压缩区间内的工具调用轨迹条目。 */
   entries: readonly ToolTraceEntry[];

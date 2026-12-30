@@ -131,17 +131,17 @@ export class ToolTrace {
  * 在有序工具调用轨迹中扫描所有已闭合的“负向突变 → 正向突变” Pair：
  * - 正常态：`ok === true` 且 `reason` 为 `'explore'` 或 `'build'`；
  * - 异常态：`ok === false` 或 `reason === 'fix'`；
- * - 左边界规则：`ok === false` 取报错当步；`reason === 'fix'`（且上步正常）取 `fix` 前一步；
- * - 右边界规则：异常态回到正常态时闭合，区间为 `[startStep, lastNegativeStep]`（不含正向恢复步）。
+ * - 左边界规则：无论 `error` 还是 `fix`，均从负向突变当步开始（不删除前一步正常工作，`fix` 时通过 `precedingStep` 提供只读前文参考）；
+ * - 右边界规则：异常态回到正常态时闭合，移除区间为 `[startStep, lastNegativeStep]`（不含正向恢复步 `positiveStep`）。
  */
 export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): ToolTracePair[] {
   const pairs: ToolTracePair[] = [];
   let lastPositiveEntry: ToolTraceEntry | null = null;
-  let lastClosedEndStep = -1;
   let openNegative: {
     startStep: number;
     negativeStep: number;
     negativeTrigger: 'error' | 'fix';
+    precedingStep?: number;
     lastNegativeStep: number;
   } | null = null;
 
@@ -149,13 +149,11 @@ export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): 
     if (isNegativeTraceEntry(entry)) {
       if (openNegative === null) {
         const isError = !entry.ok;
-        const canUsePrevPositive =
-          !isError && lastPositiveEntry !== null && lastPositiveEntry.step > lastClosedEndStep;
-        const startStep = canUsePrevPositive ? lastPositiveEntry!.step : entry.step;
         openNegative = {
-          startStep,
+          startStep: entry.step,
           negativeStep: entry.step,
           negativeTrigger: isError ? 'error' : 'fix',
+          ...(!isError && lastPositiveEntry !== null ? { precedingStep: lastPositiveEntry.step } : {}),
           lastNegativeStep: entry.step,
         };
       } else {
@@ -181,10 +179,12 @@ export function detectClosedToolTracePairs(entries: readonly ToolTraceEntry[]): 
         endStep,
         negativeStep: openNegative.negativeStep,
         negativeTrigger: openNegative.negativeTrigger,
+        ...(openNegative.precedingStep !== undefined
+          ? { precedingStep: openNegative.precedingStep }
+          : {}),
         positiveStep: entry.step,
         entries: pairEntries,
       });
-      lastClosedEndStep = endStep;
       openNegative = null;
     }
 

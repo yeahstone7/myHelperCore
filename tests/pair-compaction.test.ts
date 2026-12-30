@@ -52,15 +52,23 @@ function makeStream(parts: StreamPart[]): DoStreamResult {
   };
 }
 
-/** 构造单轮 `run_js` 工具调用流响应。 */
+/** 构造单轮 `run_js` 工具调用流响应（可选附带长思考链用于测试 reasoning 剥离）。 */
 function makeRunJsTurn(
   callId: string,
   reason: 'explore' | 'fix' | 'build',
   code: string,
-  inputTokens = 60
+  inputTokens = 60,
+  reasoningText?: string
 ): DoStreamResult {
-  return makeStream([
-    { type: 'stream-start', warnings: [] },
+  const parts: StreamPart[] = [{ type: 'stream-start', warnings: [] }];
+  if (reasoningText) {
+    parts.push(
+      { type: 'reasoning-start', id: `r-${callId}` },
+      { type: 'reasoning-delta', id: `r-${callId}`, delta: reasoningText },
+      { type: 'reasoning-end', id: `r-${callId}` }
+    );
+  }
+  parts.push(
     {
       type: 'tool-call',
       toolName: 'run_js',
@@ -74,8 +82,9 @@ function makeRunJsTurn(
         inputTokens: { total: inputTokens, noCache: inputTokens, cacheRead: 0, cacheWrite: 0 },
         outputTokens: { total: 4, text: 0, reasoning: 4 },
       },
-    },
-  ]);
+    }
+  );
+  return makeStream(parts);
 }
 
 /** 构造单轮纯文本收敛流响应。 */
@@ -109,10 +118,10 @@ function makeGenerateResult(text: string): DoGenerateResult {
   };
 }
 
-test('detectClosedToolTracePairs enforces exact left boundaries for fix vs error triggers and merges streaks', () => {
+test('detectClosedToolTracePairs starts both fix and error pairs at the negative step and attaches read-only precedingStep for fix', () => {
   // 复刻真实 bun-sourcemap-leak 轨迹：
-  // Pair #1：S8(build,ok) -> S9(fix,ok) -> S10(build,ok) => 左边界为 fix 前一步 S8，区间 [8, 9]
-  // Pair #2：S13(build,err) -> S14(fix,ok) -> S15(build,ok) => 左边界为 error 当步 S13，区间 [13, 14]
+  // Pair #1：S8(build,ok) -> S9(fix,ok) -> S10(build,ok) => 仅删 [9, 9]，S8 保留并挂为 precedingStep=8，S10 为 positiveStep=10
+  // Pair #2：S13(build,err) -> S14(fix,ok) -> S15(build,ok) => 删 [13, 14]，无 precedingStep，S15 为 positiveStep=15
   const bunLike = [
     entry(0, 'explore', true),
     entry(7, 'build', true),
@@ -129,20 +138,22 @@ test('detectClosedToolTracePairs enforces exact left boundaries for fix vs error
   const pairs = detectClosedToolTracePairs(bunLike);
   assert.equal(pairs.length, 2);
 
-  assert.equal(pairs[0]?.startStep, 8);
+  assert.equal(pairs[0]?.startStep, 9);
   assert.equal(pairs[0]?.endStep, 9);
   assert.equal(pairs[0]?.negativeStep, 9);
   assert.equal(pairs[0]?.negativeTrigger, 'fix');
+  assert.equal(pairs[0]?.precedingStep, 8);
   assert.equal(pairs[0]?.positiveStep, 10);
   assert.deepEqual(
     pairs[0]?.entries.map((e) => e.step),
-    [8, 9]
+    [9]
   );
 
   assert.equal(pairs[1]?.startStep, 13);
   assert.equal(pairs[1]?.endStep, 14);
   assert.equal(pairs[1]?.negativeStep, 13);
   assert.equal(pairs[1]?.negativeTrigger, 'error');
+  assert.equal(pairs[1]?.precedingStep, undefined);
   assert.equal(pairs[1]?.positiveStep, 15);
   assert.deepEqual(
     pairs[1]?.entries.map((e) => e.step),
@@ -168,16 +179,17 @@ test('detectClosedToolTracePairs enforces exact left boundaries for fix vs error
       start: p.startStep,
       end: p.endStep,
       trigger: p.negativeTrigger,
+      prev: p.precedingStep,
       pos: p.positiveStep,
     })),
     [
-      { start: 0, end: 0, trigger: 'error', pos: 1 },
-      { start: 2, end: 5, trigger: 'fix', pos: 6 },
+      { start: 0, end: 0, trigger: 'error', prev: undefined, pos: 1 },
+      { start: 3, end: 5, trigger: 'fix', prev: 2, pos: 6 },
     ]
   );
 });
 
-test('runtime detects closed pairs online, compacts them in place as <pair_tip>, preserves prefix order, and replays from JSONL', async (t) => {
+test('runtime compacts only negative steps, provides read-only preceding/recovery references, strips long reasoning, and preserves pair tips across global compaction', async (t) => {
   const prevHome = process.env.MYHELPER_HOME;
   const home = await mkdtemp(join(tmpdir(), 'myhelper-pair-home-'));
   const cwd = await mkdtemp(join(tmpdir(), 'myhelper-pair-cwd-'));
@@ -189,27 +201,32 @@ test('runtime detects closed pairs online, compacts them in place as <pair_tip>,
     await rm(cwd, { recursive: true, force: true });
   });
 
-  // Step 0: explore (保留在 Pair #1 前的稳定前缀)
-  // Step 1: build (逻辑问题) -> Step 2: fix -> Step 3: build (闭合 Pair #1: [1..2])
-  // Step 4: build (ok=false 抛错) -> Step 5: fix -> Step 6: build (闭合 Pair #2: [4..5])
-  // Step 7: 收敛文本回复（校验上下文已含两段 <pair_tip> 且前缀 turn:0 完整保留）
+  // 构造 30,000 字符的超长 reasoning，验证序列化时必须剥离旧思考链、绝不挤掉真正的 tool-call 代码与报错栈
+  const giantReasoning = 'LONG_THINKING_NOISE '.repeat(1500);
+
+  // Step 0: explore (前缀保留)
+  // Step 1: build (正常工作保留，仅作为 Pair #1 的只读 preceding_turn_reference)
+  // Step 2: fix (ok=true，被 Pair #1 压缩移除)
+  // Step 3: build (闭合 Pair #1 [2..2]，保留并作为只读 recovery_turn_reference)
+  // Step 4: build (ok=false + 30K 长思考链，被 Pair #2 压缩移除)
+  // Step 5: build (无 fix 直接恢复闭合 Pair #2 [4..4]，保留并作为只读 recovery_turn_reference 让压缩器看到真实修法)
+  // Step 6: 收敛回复
   let streamCall = 0;
   let step4PromptText = '';
-  let step7PromptText = '';
+  let step6PromptText = '';
   t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
     const idx = streamCall++;
     const bodyText = JSON.stringify(request.prompt);
     if (idx === 0) return makeRunJsTurn('c0', 'explore', 'return "PREFIX_KEEP_S0"');
-    if (idx === 1) return makeRunJsTurn('c1', 'build', 'return "S1_BAD_LOGIC"');
-    if (idx === 2) return makeRunJsTurn('c2', 'fix', 'return "S2_PATCHED_LOGIC"');
-    if (idx === 3) return makeRunJsTurn('c3', 'build', 'return "S3_RECOVERED_KEEP"');
+    if (idx === 1) return makeRunJsTurn('c1', 'build', 'return "S1_VALID_WORK_KEEP"');
+    if (idx === 2) return makeRunJsTurn('c2', 'fix', 'return "S2_FIX_REMOVE"');
+    if (idx === 3) return makeRunJsTurn('c3', 'build', 'return "S3_VERIFY_KEEP"');
     if (idx === 4) {
       step4PromptText = bodyText;
-      return makeRunJsTurn('c4', 'build', 'throw new Error("S4_RUNTIME_CRASH")');
+      return makeRunJsTurn('c4', 'build', 'throw new Error("S4_EXACT_ERROR_CODE")', 60, giantReasoning);
     }
-    if (idx === 5) return makeRunJsTurn('c5', 'fix', 'return "S5_FIXED_CRASH"');
-    if (idx === 6) return makeRunJsTurn('c6', 'build', 'return "S6_FINAL_OK"');
-    step7PromptText = bodyText;
+    if (idx === 5) return makeRunJsTurn('c5', 'build', 'return "S5_DIRECT_RECOVERY_FIX"');
+    step6PromptText = bodyText;
     return makeTextTurn('all pairs compacted cleanly');
   });
 
@@ -218,9 +235,12 @@ test('runtime detects closed pairs online, compacts them in place as <pair_tip>,
     const promptJson = JSON.stringify(request.prompt);
     compactPrompts.push(promptJson);
     if (compactPrompts.length === 1) {
-      return makeGenerateResult('1. What failed: S1 logic bug\n2. Tip / Fix: Patch logic\n3. Persisted changes: None');
+      return makeGenerateResult('1. What failed: S1 logic issue\n2. Tip / Fix: S2 patch rule\n3. Persisted changes: None');
     }
-    return makeGenerateResult('1. What failed: S4 runtime crash\n2. Tip / Fix: Guard throw\n3. Persisted changes: None');
+    if (compactPrompts.length === 2) {
+      return makeGenerateResult('1. What failed: S4_EXACT_ERROR_CODE\n2. Tip / Fix: S5 recovery rule\n3. Persisted changes: None');
+    }
+    return makeGenerateResult('GLOBAL_FULL_CHECKPOINT_SUMMARY');
   });
 
   const logger = createJsonlLoggerFeature({ cwd });
@@ -231,69 +251,79 @@ test('runtime detects closed pairs online, compacts them in place as <pair_tip>,
     features: [logger],
   });
 
-  const run = await session.send({ prompt: 'run pair compaction flow' });
-  assert.equal(run.finalText, 'all pairs compacted cleanly');
+  try {
+    const run = await session.send({ prompt: 'run pair compaction flow' });
+    assert.equal(run.finalText, 'all pairs compacted cleanly');
 
-  // 1. 验证两次 Pair 局部压缩各自仅输入对应闭环的 turn，绝不混入无关轮次
-  assert.equal(compactPrompts.length, 2);
-  assert.match(compactPrompts[0]!, /S1_BAD_LOGIC/);
-  assert.match(compactPrompts[0]!, /S2_PATCHED_LOGIC/);
-  assert.doesNotMatch(compactPrompts[0]!, /PREFIX_KEEP_S0/);
-  assert.doesNotMatch(compactPrompts[0]!, /S3_RECOVERED_KEEP/);
+    // 1. 验证 Pair #1 (fix 触发)：仅移除 turn:2，但给压缩模型看了只读 <preceding_turn_reference>(S1) 和 <recovery_turn_reference>(S3)
+    assert.equal(compactPrompts.length, 2);
+    assert.match(compactPrompts[0]!, /<preceding_turn_reference step=\\"1\\" kept_in_context=\\"true\\">/);
+    assert.match(compactPrompts[0]!, /S1_VALID_WORK_KEEP/);
+    assert.match(compactPrompts[0]!, /<pair_turns_to_compact steps=\\"2..2\\">/);
+    assert.match(compactPrompts[0]!, /S2_FIX_REMOVE/);
+    assert.match(compactPrompts[0]!, /<recovery_turn_reference step=\\"3\\" kept_in_context=\\"true\\">/);
+    assert.match(compactPrompts[0]!, /S3_VERIFY_KEEP/);
+    assert.doesNotMatch(compactPrompts[0]!, /PREFIX_KEEP_S0/);
 
-  assert.match(compactPrompts[1]!, /S4_RUNTIME_CRASH/);
-  assert.match(compactPrompts[1]!, /S5_FIXED_CRASH/);
-  assert.doesNotMatch(compactPrompts[1]!, /S3_RECOVERED_KEEP/);
-  assert.doesNotMatch(compactPrompts[1]!, /S6_FINAL_OK/);
+    // 2. 验证 Pair #2 (error 直接恢复)：30K 长 reasoning 被剥离，S4 真实报错栈与 S5 修复代码均完整送达压缩器
+    assert.doesNotMatch(compactPrompts[1]!, /LONG_THINKING_NOISE/);
+    assert.match(compactPrompts[1]!, /<pair_turns_to_compact steps=\\"4..4\\">/);
+    assert.match(compactPrompts[1]!, /S4_EXACT_ERROR_CODE/);
+    assert.match(compactPrompts[1]!, /<recovery_turn_reference step=\\"5\\" kept_in_context=\\"true\\">/);
+    assert.match(compactPrompts[1]!, /S5_DIRECT_RECOVERY_FIX/);
 
-  // 2. 验证原位替换顺序：turn:0 在前，context:pair:1-2 取代 turn:1..2，turn:3 居中，context:pair:4-5 取代 turn:4..5，turn:6..7 在后
-  assert.deepEqual(
-    session.context.getSnippets().map((s) => s.id),
-    [
-      'instruction:base',
-      'message:1',
-      'turn:0',
-      'context:pair:1-2',
-      'turn:3',
-      'context:pair:4-5',
-      'turn:6',
-      'turn:7',
-    ]
-  );
+    // 3. 验证主上下文：S1 正常工作完好保留未埋没，仅 S2 与 S4 两个异常步被原位替换为 <pair_tip>
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      [
+        'instruction:base',
+        'message:1',
+        'turn:0',
+        'turn:1',
+        'context:pair:2-2',
+        'turn:3',
+        'context:pair:4-4',
+        'turn:5',
+        'turn:6',
+      ]
+    );
 
-  // 3. 验证后续推理实际收到的上下文包含 <pair_tip> 且移除了被压缩的原始脏报错轮次
-  assert.match(step4PromptText, /PREFIX_KEEP_S0/);
-  assert.match(step4PromptText, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"1-2\\">/);
-  assert.match(step4PromptText, /S3_RECOVERED_KEEP/);
-  assert.doesNotMatch(step4PromptText, /S1_BAD_LOGIC/);
+    assert.match(step4PromptText, /S1_VALID_WORK_KEEP/);
+    assert.match(step4PromptText, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"2-2\\">/);
+    assert.doesNotMatch(step4PromptText, /S2_FIX_REMOVE/);
+    assert.match(step6PromptText, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"4-4\\">/);
+    assert.match(step6PromptText, /S5_DIRECT_RECOVERY_FIX/);
+    assert.doesNotMatch(step6PromptText, /throw new Error/);
 
-  assert.match(step7PromptText, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"4-5\\">/);
-  assert.match(step7PromptText, /S6_FINAL_OK/);
-  assert.doesNotMatch(step7PromptText, /S4_RUNTIME_CRASH/);
+    // 4. 验证 toolTrace 归档仅含被折叠的异常步 [2] 和 [4]，其余正常步 [0, 1, 3, 5] 留在 current
+    const trace = session.context.toolTrace;
+    assert.equal(trace.archives.length, 2);
+    assert.deepEqual(
+      trace.archives[0]?.entries.map((e) => e.step),
+      [2]
+    );
+    assert.deepEqual(
+      trace.archives[1]?.entries.map((e) => e.step),
+      [4]
+    );
+    assert.deepEqual(
+      trace.current.map((e) => e.step),
+      [0, 1, 3, 5]
+    );
+    assert.equal(trace.closedPairs.length, 0);
 
-  // 4. 验证 toolTrace 归档精确保存了两次压缩前 Pair，current 仅剩未折叠轮次且 closedPairs 归零
-  const trace = session.context.toolTrace;
-  assert.equal(trace.archives.length, 2);
-  assert.equal(trace.archives[0]?.reason, 'pair');
-  assert.deepEqual(
-    trace.archives[0]?.entries.map((e) => e.step),
-    [1, 2]
-  );
-  assert.equal(trace.archives[1]?.reason, 'pair');
-  assert.deepEqual(
-    trace.archives[1]?.entries.map((e) => e.step),
-    [4, 5]
-  );
-  assert.deepEqual(
-    trace.current.map((e) => e.step),
-    [0, 3, 6]
-  );
-  assert.equal(trace.closedPairs.length, 0);
-  assert.equal(trace.all.length, 7);
+    // 5. 触发全局压缩：所有 <pair_tip> 必须原样穿透保留，严禁被全量摘要二次稀释或删除
+    const globalCompact = await session.compact?.();
+    assert.equal(globalCompact?.compacted, true);
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      ['instruction:base', 'context:summary', 'context:pair:2-2', 'context:pair:4-4']
+    );
+  } finally {
+    await session.close();
+  }
 
-  await session.close();
-
-  // 5. 验证 JSONL 恢复后 <pair_tip> 块与 toolTrace.archives 严格一致重建
+  // 6. 验证 JSONL 恢复后全局 <summary> 与全部穿透存活的 <pair_tip> 以及 toolTrace 归档严格还原
   const resumedFeature = await createSessionResumeFeature({ target: logger.filePath, cwd });
   const resumed = await createAgentSession({
     cwd,
@@ -303,22 +333,11 @@ test('runtime detects closed pairs online, compacts them in place as <pair_tip>,
   try {
     assert.deepEqual(
       resumed.context.getSnippets().map((s) => s.id),
-      [
-        'instruction:base',
-        'message:1',
-        'turn:0',
-        'context:pair:1-2',
-        'turn:3',
-        'context:pair:4-5',
-        'turn:6',
-        'turn:7',
-      ]
+      ['instruction:base', 'context:summary', 'context:pair:2-2', 'context:pair:4-4']
     );
-    assert.equal(resumed.context.toolTrace.archives.length, 2);
-    assert.deepEqual(
-      resumed.context.toolTrace.current.map((e) => e.step),
-      [0, 3, 6]
-    );
+    assert.equal(resumed.context.toolTrace.archives.length, 3);
+    assert.equal(resumed.context.toolTrace.current.length, 0);
+    assert.equal(resumed.context.toolTrace.all.length, 6);
   } finally {
     await resumed.close();
   }

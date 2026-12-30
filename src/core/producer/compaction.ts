@@ -19,8 +19,11 @@ import { stripReasoningPartsFromMessages } from './agent-loop.ts';
 export const DEFAULT_SUMMARY_SNIPPET_ID = 'context:summary';
 /** 突变 Pair 局部压缩生成的原位 Tip 块 ID 前缀（格式 `context:pair:<start>-<end>`）。 */
 export const PAIR_SUMMARY_SNIPPET_PREFIX = 'context:pair:';
-const DEFAULT_MAX_FALLBACK_CHARS = 60_000;
-const MAX_SERIALIZED_ITEM_CHARS = 6_000;
+const DEFAULT_MAX_FALLBACK_CHARS = 120_000;
+/** 单条助手消息（剥离 reasoning 后）在独立/Pair 序列化时的字符上限。 */
+const MAX_ASSISTANT_PART_CHARS = 12_000;
+/** 单条工具输出或上下文块在独立/Pair 序列化时的字符上限（超长时留头留尾保留报错栈）。 */
+const MAX_TOOL_RESULT_CHARS = 12_000;
 
 /**
  * 独立上下文压缩生产器（基于 Vercel AI SDK `generateText`）：
@@ -129,7 +132,8 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       };
     }
 
-    const pairSnippets = collectPairSnippets(context.getSnippets(), pair);
+    const allSnippets = context.getSnippets();
+    const pairSnippets = collectPairSnippets(allSnippets, pair);
     if (pairSnippets.length === 0) {
       return {
         compacted: false,
@@ -140,11 +144,23 @@ export class AiSdkCompactionProducer implements CompactionProducer {
     }
 
     options.signal?.throwIfAborted();
+    const precedingSnippet =
+      pair.precedingStep !== undefined && pair.precedingStep < pair.startStep
+        ? findTurnSnippet(allSnippets, pair.precedingStep)
+        : undefined;
+    const recoverySnippet = findTurnSnippet(allSnippets, pair.positiveStep);
     const transcript = serializeSnippetsForFallback(pairSnippets, this.maxFallbackChars);
+    const precedingTranscript = precedingSnippet
+      ? serializeSnippetsForFallback([precedingSnippet], MAX_ASSISTANT_PART_CHARS + MAX_TOOL_RESULT_CHARS)
+      : undefined;
+    const recoveryTranscript = recoverySnippet
+      ? serializeSnippetsForFallback([recoverySnippet], MAX_ASSISTANT_PART_CHARS + MAX_TOOL_RESULT_CHARS)
+      : undefined;
+
     const result = await generateText({
       model: this.pairModel,
       system: PAIR_COMPACT_SYSTEM,
-      prompt: buildPairCompactPrompt(pair, transcript),
+      prompt: buildPairCompactPrompt(pair, transcript, precedingTranscript, recoveryTranscript),
       ...(this.pairProviderOptions ? { providerOptions: this.pairProviderOptions } : {}),
       ...(options.signal ? { abortSignal: options.signal } : {}),
     });
@@ -241,7 +257,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
   }
 }
 
-/** 筛选本次全量压缩可被折叠的历史时间线片段（含 message、turn、旧 summary 与已有 pair_tip，严禁误删指令与活跃扩展块）。 */
+/** 筛选本次全量压缩可被折叠的历史时间线片段（含 message、turn 与旧 summary，保留指令、活跃扩展块及所有 `<pair_tip>` 防二次摘要遗忘）。 */
 function collectCollapsibleSnippets(
   snippets: readonly ContextSnippet[],
   summaryId: string
@@ -251,8 +267,7 @@ function collectCollapsibleSnippets(
       snippet.slot === 'timeline' &&
       (snippet.kind === 'message' ||
         snippet.kind === 'turn' ||
-        (snippet.kind === 'block' &&
-          (snippet.id === summaryId || snippet.id.startsWith(PAIR_SUMMARY_SNIPPET_PREFIX))))
+        (snippet.kind === 'block' && snippet.id === summaryId))
   );
 }
 
@@ -265,6 +280,14 @@ function collectPairSnippets(
     (snippet) =>
       snippet.kind === 'turn' && snippet.step >= pair.startStep && snippet.step <= pair.endStep
   );
+}
+
+/** 按轮次编号查找对应的单个 TurnSnippet（供 Pair 压缩读取只读前文或正向恢复参考轮次）。 */
+function findTurnSnippet(
+  snippets: readonly ContextSnippet[],
+  step: number
+): ContextSnippet | undefined {
+  return snippets.find((snippet) => snippet.kind === 'turn' && snippet.step === step);
 }
 
 /** 构造追加到热前缀尾部的 Cache-Safe Fork 交接摘要指令。 */
@@ -302,7 +325,7 @@ function buildStandaloneCompactPrompt(transcript: string, focus?: string): strin
   return parts.join('\n');
 }
 
-/** 将待折叠片段序列化为受字符预算保护的纯文本记录，供超窗降级独立摘要使用。 */
+/** 将待折叠片段序列化为受字符预算保护的纯文本记录：剥离旧 reasoning 并对助手调用与工具结果分部件限长，防止长思考挤掉报错栈。 */
 function serializeSnippetsForFallback(
   snippets: readonly ContextSnippet[],
   maxChars: number
@@ -311,47 +334,69 @@ function serializeSnippetsForFallback(
   let usedChars = 0;
 
   for (const snippet of snippets) {
-    const raw = formatSnippetText(snippet);
-    const bounded =
-      raw.length > MAX_SERIALIZED_ITEM_CHARS
-        ? `${raw.slice(0, MAX_SERIALIZED_ITEM_CHARS)}\n... [truncated]`
-        : raw;
+    const formatted = formatSnippetText(snippet);
+    if (!formatted) continue;
 
-    if (usedChars + bounded.length > maxChars) {
+    if (usedChars + formatted.length > maxChars) {
       const remaining = maxChars - usedChars;
       if (remaining > 120) {
-        chunks.push(`${bounded.slice(0, remaining)}\n... [history truncated for fallback compaction]`);
+        chunks.push(
+          `${truncateHeadTail(formatted, remaining)}\n... [history truncated for compaction budget]`
+        );
       }
       break;
     }
 
-    chunks.push(bounded);
-    usedChars += bounded.length + 2;
+    chunks.push(formatted);
+    usedChars += formatted.length + 2;
   }
 
   return chunks.join('\n\n');
 }
 
-/** 将单条可折叠 Snippet 转为简洁文本片段。 */
+/** 将单条 Snippet 转为分部件限长的简洁文本：Turn 剥离 reasoning 分片并独立保护 tool-call 代码与 toolResult 报错输出。 */
 function formatSnippetText(snippet: ContextSnippet): string {
   if (snippet.kind === 'block') {
-    return `[prior_summary]\n${snippet.content}`;
+    const label = snippet.tag === 'pair_tip' ? 'pair_tip' : 'prior_summary';
+    return `[${label}]\n${truncateHeadTail(snippet.content, MAX_TOOL_RESULT_CHARS)}`;
   }
   if (snippet.kind === 'message') {
     return snippet.messages
-      .map((msg) => `[${msg.role}]\n${stringifyContent(msg.content)}`)
+      .map((msg) => `[${msg.role}]\n${truncateHeadTail(stringifyContent(msg.content), MAX_TOOL_RESULT_CHARS)}`)
       .join('\n');
   }
   if (snippet.kind === 'turn') {
-    const parts = snippet.assistantMessages.map(
-      (msg) => `[assistant step=${snippet.step}]\n${stringifyContent(msg.content)}`
+    // 压缩器仅需实际工具调用代码、助手正文与工具返回结果，剥离旧 reasoning 避免长思考挤掉报错现场
+    const visibleAssistant = stripReasoningPartsFromMessages(snippet.assistantMessages);
+    const parts = visibleAssistant.map(
+      (msg) =>
+        `[assistant step=${snippet.step}]\n${truncateHeadTail(
+          stringifyContent(msg.content),
+          MAX_ASSISTANT_PART_CHARS
+        )}`
     );
     for (const toolRes of snippet.toolResults) {
-      parts.push(`[tool ${toolRes.toolName}]\n${stringifyContent(toolRes.output)}`);
+      parts.push(
+        `[tool ${toolRes.toolName}]\n${truncateHeadTail(
+          stringifyContent(toolRes.output),
+          MAX_TOOL_RESULT_CHARS
+        )}`
+      );
     }
     return parts.join('\n');
   }
   return '';
+}
+
+/** 留头留尾截断超长文本，确保脚本开头与末尾报错堆栈同时保留在预算内。 */
+function truncateHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 64) return text.slice(0, maxChars);
+  const marker = '\n... [truncated middle] ...\n';
+  const budget = Math.max(16, maxChars - marker.length);
+  const headLen = Math.ceil(budget * 0.6);
+  const tailLen = budget - headLen;
+  return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`;
 }
 
 /** 将任意消息或工具输出安全序列化为字符串。 */
@@ -364,29 +409,59 @@ function stringifyContent(value: unknown): string {
   }
 }
 
-/** 构造突变 Pair 局部压缩的用户提示词：附带该闭环区间的 toolTrace 信号与原始轮次切片。 */
-function buildPairCompactPrompt(pair: ToolTracePair, transcript: string): string {
+/** 构造突变 Pair 局部压缩的用户提示词：包含待移除异常轮次及不删除的前文/正向恢复只读参考轮次。 */
+function buildPairCompactPrompt(
+  pair: ToolTracePair,
+  transcript: string,
+  precedingTranscript?: string,
+  recoveryTranscript?: string
+): string {
   const traceLines = pair.entries.map((entry) => {
     const status = entry.ok ? 'ok' : `error: ${entry.error ?? 'failed'}`;
     return `- step ${entry.step} (${entry.toolName}, reason=${entry.reason ?? 'unknown'}, ${status})`;
   });
 
-  return [
-    `Compress the resolved error-fix loop covering steps ${pair.startStep}..${pair.endStep} (triggered by ${pair.negativeTrigger} at step ${pair.negativeStep}, recovered at step ${pair.positiveStep}).`,
+  const sections = [
+    `Compress ONLY the resolved error-fix steps ${pair.startStep}..${pair.endStep} (triggered by ${pair.negativeTrigger} at step ${pair.negativeStep}, recovered at step ${pair.positiveStep}).`,
+    'Any <preceding_turn_reference> or <recovery_turn_reference> below will REMAIN intact in the main context and is provided read-only so you can see the exact cause and verified fix. Do NOT duplicate content already preserved in those reference turns.',
     '',
     'Output ONLY these 3 concise sections (no preamble, preserve exact file paths, commands, and identifiers):',
     '1. **What failed**: The concrete mistake, failing command, or error encountered.',
-    '2. **Tip / Fix**: The root cause and reusable rule (Don\'t X -> Do Y) so the agent does not repeat it.',
-    '3. **Persisted changes**: Any file edits, created files, or workspace state changes from these steps that still remain in effect (write "None" if no workspace changes survived).',
+    '2. **Tip / Fix**: The root cause and reusable rule (Don\'t X -> Do Y) grounded in the actual fix that worked.',
+    '3. **Persisted changes**: Any file edits, created files, or workspace state changes made inside steps ' +
+      `${pair.startStep}..${pair.endStep} that still remain in effect (write "None" if none survived).`,
     '',
     '<pair_tool_trace>',
     ...traceLines,
     '</pair_tool_trace>',
+  ];
+
+  if (precedingTranscript) {
+    sections.push(
+      '',
+      `<preceding_turn_reference step="${pair.precedingStep}" kept_in_context="true">`,
+      precedingTranscript,
+      '</preceding_turn_reference>'
+    );
+  }
+
+  sections.push(
     '',
-    '<pair_turns>',
+    `<pair_turns_to_compact steps="${pair.startStep}..${pair.endStep}">`,
     transcript,
-    '</pair_turns>',
-  ].join('\n');
+    '</pair_turns_to_compact>'
+  );
+
+  if (recoveryTranscript) {
+    sections.push(
+      '',
+      `<recovery_turn_reference step="${pair.positiveStep}" kept_in_context="true">`,
+      recoveryTranscript,
+      '</recovery_turn_reference>'
+    );
+  }
+
+  return sections.join('\n');
 }
 
 const STANDALONE_COMPACT_SYSTEM =
