@@ -107,6 +107,12 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ...(options.compaction?.maxTipsTokens !== undefined
         ? { maxTipsTokens: options.compaction.maxTipsTokens }
         : {}),
+      ...(options.compaction?.maxExploreTokens !== undefined
+        ? { maxExploreTokens: options.compaction.maxExploreTokens }
+        : {}),
+      ...(options.compaction?.maxSummaryTokens !== undefined
+        ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
+        : {}),
     });
   const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
   const defaultReserve = Math.min(
@@ -117,6 +123,24 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     enabled: options.compaction?.enabled ?? true,
     ...(options.compaction?.pairCompaction !== undefined
       ? { pairCompaction: options.compaction.pairCompaction }
+      : {}),
+    ...(options.compaction?.exploreCompaction !== undefined
+      ? { exploreCompaction: options.compaction.exploreCompaction }
+      : {}),
+    ...(options.compaction?.exploreTransitionTokens !== undefined
+      ? { exploreTransitionTokens: options.compaction.exploreTransitionTokens }
+      : {}),
+    ...(options.compaction?.exploreMaxTokens !== undefined
+      ? { exploreMaxTokens: options.compaction.exploreMaxTokens }
+      : {}),
+    ...(options.compaction?.maxTipsTokens !== undefined
+      ? { maxTipsTokens: options.compaction.maxTipsTokens }
+      : {}),
+    ...(options.compaction?.maxExploreTokens !== undefined
+      ? { maxExploreTokens: options.compaction.maxExploreTokens }
+      : {}),
+    ...(options.compaction?.maxSummaryTokens !== undefined
+      ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
       : {}),
     contextWindow,
     reserveTokens: options.compaction?.reserveTokens ?? defaultReserve,
@@ -138,6 +162,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       baseInstructions: freshBaseInstructions,
       compactor,
       compaction,
+      preserveReasoning: modelExec.preserveReasoning,
       ...(hydrated ? { initialStats: hydrated.initialStats } : {}),
       onClose: () => {
         cleanupFeatures();

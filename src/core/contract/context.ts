@@ -158,12 +158,31 @@ export interface ToolTraceOpenNegative {
 }
 
 /**
+ * 当前活跃窗口中连续纯成功 `explore` 探索区间（供在线 Explore 局部压缩按 32K/64K 规则触发）：
+ * - 若后续遇到 `build` / `fix` / `error`，则记录 `nextStep` 与 `nextTrigger`（出口步保留原文并作只读参考）；
+ * - 若仍位于活跃尾部未切出，则 `nextStep` 为 `undefined`（供 64K 硬上限规则触发）。
+ */
+export interface ToolTraceExploreRun {
+  /** 连续纯成功 `explore` 区间的起始轮次编号（含）。 */
+  startStep: number;
+  /** 连续纯成功 `explore` 区间的结束轮次编号（含）。 */
+  endStep: number;
+  /** 可选：切出探索态的首个出口轮次编号（build / fix / error，不删除，仅供只读参考）。 */
+  nextStep?: number;
+  /** 可选：触发探索态切出的出口轮次状态类别。 */
+  nextTrigger?: 'build' | 'fix' | 'error';
+  /** 归属 `[startStep, endStep]` 区间内的工具调用轨迹条目。 */
+  entries: readonly ToolTraceEntry[];
+}
+
+/**
  * 上下文层维护的独立 `toolTrace` 只读快照：
  * - `current`：当前活跃（尚未被压缩折叠）窗口的工具调用轨迹；
  * - `archives`：历次上下文压缩前保存的历史归档快照（压缩后仍完整可查）；
  * - `all`：跨压缩窗口按执行先后顺序展开的全量工具调用轨迹；
  * - `closedPairs`：当前活跃窗口中已闭合且尚未被压缩的负向/正向突变 Pair 列表；
- * - `openNegative`：可选，当前活跃窗口尾部尚未闭合的负向排错区间（供全量压缩保护排错现场）。
+ * - `openNegative`：可选，当前活跃窗口尾部尚未闭合的负向排错区间（供全量压缩保护排错现场）；
+ * - `exploreRuns`：当前活跃窗口中全部连续纯成功 `explore` 区间（供 32K 拐点与 64K 上限局部压缩判定）。
  */
 export interface ToolTraceSnapshot {
   readonly current: readonly ToolTraceEntry[];
@@ -171,6 +190,7 @@ export interface ToolTraceSnapshot {
   readonly all: readonly ToolTraceEntry[];
   readonly closedPairs: readonly ToolTracePair[];
   readonly openNegative?: ToolTraceOpenNegative;
+  readonly exploreRuns: readonly ToolTraceExploreRun[];
 }
 
 /**

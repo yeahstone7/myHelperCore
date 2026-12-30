@@ -14,13 +14,18 @@ import type {
   ModelStepCompletedEvent,
   RuntimeInitialStats,
   StreamConsumer,
+  ToolTraceExploreRun,
   ToolTracePair,
+  TurnSnippet,
   Unsubscribe,
 } from './contract/index.ts';
+import { estimateTurnSnippetTokens } from './shared/tokens.ts';
 import type { DefaultAgentRuntimeOptions } from './type/runtime.ts';
 
 const DEFAULT_CONTEXT_WINDOW = 131_072;
 const DEFAULT_RESERVE_TOKENS = 16_384;
+const DEFAULT_EXPLORE_TRANSITION_TOKENS = 32_000;
+const DEFAULT_EXPLORE_MAX_TOKENS = 64_000;
 
 /**
  * 默认底层执行容器实现（AgentRuntime）：
@@ -44,10 +49,20 @@ export class DefaultAgentRuntime implements AgentRuntime {
   private readonly autoCompactTriggerTokens: number | null;
   /** 是否在每步封箱后自动检测并局部压缩已闭合的负向/正向突变 Pair。 */
   private readonly pairCompactionEnabled: boolean;
+  /** 是否在每步封箱后自动检测并局部压缩重度连续 `explore(ok)` 探索区间。 */
+  private readonly exploreCompactionEnabled: boolean;
+  /** 连续 `explore(ok)` 遇到 `build/fix/error` 切出时触发局部压缩的 Token 门槛（默认 32K）。 */
+  private readonly exploreTransitionTokens: number;
+  /** 连续 `explore(ok)` 未切出时触发硬上限局部压缩的 Token 门槛（默认 64K）。 */
+  private readonly exploreMaxTokens: number;
+  /** 是否将历史 assistant 思考链计入上下文回传占用（与模型发送策略对齐）。 */
+  private readonly preserveReasoning: boolean;
   private readonly unsubscribeCompaction: Unsubscribe;
   private readonly autoCompactionHooks = new Set<AutoCompactionHooks>();
   /** 记录已尝试过局部压缩的 Pair 键（`start-end`），防止压缩失败或跳过时在后续轮次重复触发。 */
   private readonly attemptedPairKeys = new Set<string>();
+  /** 记录已尝试过局部压缩的 Explore 区间键（`start-end`），防止压缩失败时重复触发。 */
+  private readonly attemptedExploreKeys = new Set<string>();
 
   private _closed = false;
   private closePromise: Promise<void> | null = null;
@@ -86,6 +101,13 @@ export class DefaultAgentRuntime implements AgentRuntime {
     this.autoCompactTriggerTokens = autoEnabled ? Math.max(1, contextWindow - reserveTokens) : null;
     this.pairCompactionEnabled =
       Boolean(options.compactor) && (options.compaction?.pairCompaction ?? autoEnabled);
+    this.exploreCompactionEnabled =
+      Boolean(options.compactor) && (options.compaction?.exploreCompaction ?? autoEnabled);
+    this.exploreTransitionTokens =
+      options.compaction?.exploreTransitionTokens ?? DEFAULT_EXPLORE_TRANSITION_TOKENS;
+    this.exploreMaxTokens =
+      options.compaction?.exploreMaxTokens ?? DEFAULT_EXPLORE_MAX_TOKENS;
+    this.preserveReasoning = options.preserveReasoning !== false;
 
     this.unsubscribeCompaction = this.bus.on('model.step.completed', (event) =>
       this.onModelStepCompleted(event)
@@ -214,17 +236,48 @@ export class DefaultAgentRuntime implements AgentRuntime {
     }
 
     // 路径 2：未达全量水位但发现新闭合的“负向→正向”突变 Pair 时，立即对其执行局部高思考压缩
-    if (!this.pairCompactionEnabled) return;
-    const pair = this.findPendingPairToCompact();
-    if (!pair) return;
+    if (this.pairCompactionEnabled) {
+      const pair = this.findPendingPairToCompact();
+      if (pair) {
+        const pairKey = formatPairKey(pair);
+        await this.runAutoCompactionCycle(event.step, async () => {
+          this.attemptedPairKeys.add(pairKey);
+          try {
+            return await this.compactor!.compact(this.context, this.bus, {
+              reason: 'pair',
+              pair,
+              beforeInputTokens: inputTokens,
+              step: event.step,
+              signal: this.activeRunSignal,
+            });
+          } catch (error) {
+            if (this.activeRunSignal?.aborted || isAbortError(error)) {
+              throw error;
+            }
+            // Pair 局部压缩失败时跳过并保留原上下文继续运行，绝不击垮主推理循环
+            return undefined;
+          }
+        });
+        return;
+      }
+    }
 
-    const pairKey = formatPairKey(pair);
+    // 路径 3：检测连续 `explore(ok)` 探索区间是否达到 64K 硬上限或“32K + 切出到 build/fix/error”拐点
+    if (!this.exploreCompactionEnabled) return;
+    const exploreCandidate = this.findPendingExploreRunToCompact();
+    if (!exploreCandidate) return;
+
+    const exploreKey = formatStepRangeKey(
+      exploreCandidate.run.startStep,
+      exploreCandidate.run.endStep
+    );
     await this.runAutoCompactionCycle(event.step, async () => {
-      this.attemptedPairKeys.add(pairKey);
+      this.attemptedExploreKeys.add(exploreKey);
       try {
         return await this.compactor!.compact(this.context, this.bus, {
-          reason: 'pair',
-          pair,
+          reason: 'explore',
+          exploreRun: exploreCandidate.run,
+          exploreTrigger: exploreCandidate.trigger,
           beforeInputTokens: inputTokens,
           step: event.step,
           signal: this.activeRunSignal,
@@ -233,7 +286,7 @@ export class DefaultAgentRuntime implements AgentRuntime {
         if (this.activeRunSignal?.aborted || isAbortError(error)) {
           throw error;
         }
-        // Pair 局部压缩失败时跳过并保留原上下文继续运行，绝不击垮主推理循环
+        // Explore 局部压缩失败时跳过并保留原上下文继续运行，绝不击垮主推理循环
         return undefined;
       }
     });
@@ -273,6 +326,53 @@ export class DefaultAgentRuntime implements AgentRuntime {
     return closedPairs.find((pair) => !this.attemptedPairKeys.has(formatPairKey(pair)));
   }
 
+  /**
+   * 从当前上下文 `toolTrace.exploreRuns` 中筛选首个满足局部压缩条件的连续 `explore(ok)` 区间：
+   * - 切出触发：后继步为 `build` / `fix` / `error` 且本段累计估算 Token >= `exploreTransitionTokens`（默认 32K），压 `[start..end]`；
+   * - 硬上限触发：仍在活跃尾部探索且本段累计估算 Token >= `exploreMaxTokens`（默认 64K），多步时压 `[start..end-1]` 保留最新 1 步热手线索。
+   */
+  private findPendingExploreRunToCompact():
+    | { run: ToolTraceExploreRun; trigger: 'overflow' | 'transition' }
+    | undefined {
+    const { exploreRuns } = this.context.getToolTrace();
+    if (exploreRuns.length === 0) return undefined;
+
+    const turnByStep = new Map<number, TurnSnippet>();
+    for (const snippet of this.context.getSnippets()) {
+      if (snippet.kind === 'turn') {
+        turnByStep.set(snippet.step, snippet);
+      }
+    }
+
+    for (const run of exploreRuns) {
+      const runTokens = estimateExploreRunTokens(run, turnByStep, this.preserveReasoning);
+
+      if (run.nextTrigger !== undefined) {
+        if (runTokens < this.exploreTransitionTokens) continue;
+        const key = formatStepRangeKey(run.startStep, run.endStep);
+        if (this.attemptedExploreKeys.has(key)) continue;
+        return { run, trigger: 'transition' };
+      }
+
+      if (runTokens < this.exploreMaxTokens) continue;
+      const compactEndStep = run.startStep < run.endStep ? run.endStep - 1 : run.endStep;
+      const keptHotStep = run.startStep < run.endStep ? run.endStep : undefined;
+      const key = formatStepRangeKey(run.startStep, compactEndStep);
+      if (this.attemptedExploreKeys.has(key)) continue;
+      return {
+        run: {
+          startStep: run.startStep,
+          endStep: compactEndStep,
+          ...(keptHotStep !== undefined ? { nextStep: keptHotStep } : {}),
+          entries: run.entries.filter((entry) => entry.step <= compactEndStep),
+        },
+        trigger: 'overflow',
+      };
+    }
+
+    return undefined;
+  }
+
   /** 执行容器关闭的实际清理步骤（解绑事件、释放消费层与沙箱、执行上层卸载回调）。 */
   private async performClose(): Promise<void> {
     this._closed = true;
@@ -298,7 +398,28 @@ function readBaseInstructions(context: AgentContext): string {
 
 /** 生成用于去重防重试的突变 Pair 唯一键（`<startStep>-<endStep>`）。 */
 function formatPairKey(pair: ToolTracePair): string {
-  return `${pair.startStep}-${pair.endStep}`;
+  return formatStepRangeKey(pair.startStep, pair.endStep);
+}
+
+/** 生成步数区间的去重键（`<startStep>-<endStep>`）。 */
+function formatStepRangeKey(startStep: number, endStep: number): string {
+  return `${startStep}-${endStep}`;
+}
+
+/** 汇总一段连续 `explore(ok)` 区间对应所有 `TurnSnippet` 的估算上下文 Token 总占用。 */
+function estimateExploreRunTokens(
+  run: ToolTraceExploreRun,
+  turnByStep: ReadonlyMap<number, TurnSnippet>,
+  preserveReasoning: boolean
+): number {
+  let total = 0;
+  for (let step = run.startStep; step <= run.endStep; step++) {
+    const turn = turnByStep.get(step);
+    if (turn) {
+      total += estimateTurnSnippetTokens(turn, preserveReasoning);
+    }
+  }
+  return total;
 }
 
 /** 判断异常是否属于标准 AbortError 取消异常。 */

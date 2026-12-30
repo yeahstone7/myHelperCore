@@ -20,7 +20,7 @@ export const eventSourceTagSchema = z.enum([
 export const snippetSlotSchema = z.enum(['instruction', 'timeline']);
 
 /** 上下文压缩触发原因校验 Schema。 */
-export const compactionReasonSchema = z.enum(['threshold', 'manual', 'pair']);
+export const compactionReasonSchema = z.enum(['threshold', 'manual', 'pair', 'explore']);
 
 /** 上下文压缩策略校验 Schema。 */
 export const compactionStrategySchema = z.enum(['fork', 'standalone']);

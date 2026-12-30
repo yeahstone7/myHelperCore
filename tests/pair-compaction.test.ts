@@ -8,8 +8,11 @@ import { runAgent } from '../src/core/agent.ts';
 import {
   detectClosedToolTracePairs,
   detectOpenToolTraceNegative,
+  detectToolTraceExploreRuns,
 } from '../src/core/context/tool-trace.ts';
 import {
+  DEFAULT_MAX_EXPLORE_TOKENS,
+  DEFAULT_MAX_SUMMARY_TOKENS,
   DEFAULT_MAX_TIPS_TOKENS,
   estimateTokenCount,
   extractPureTipFromPairContent,
@@ -331,8 +334,8 @@ test('runtime compacts only negative steps, provides read-only preceding/recover
     assert.equal(globalCompact?.tipsId, 'context:tips');
     assert.equal(compactPrompts.length, 3);
     assert.match(compactPrompts[2]!, /<trajectory_map>/);
-    assert.match(compactPrompts[2]!, /explore \(ok\)/);
-    assert.match(compactPrompts[2]!, /pair_tip \(already compacted\)/);
+    assert.match(compactPrompts[2]!, /explore \(ok, uncompacted\)/);
+    assert.match(compactPrompts[2]!, /pair_tip \(PRESERVED in <tips>\)/);
     assert.deepEqual(
       session.context.getSnippets().map((s) => s.id),
       ['instruction:base', 'context:summary', 'context:tips']
@@ -654,6 +657,322 @@ test('full compaction protects unclosed trailing error/fix tail verbatim and let
       session.context.getSnippets().map((s) => s.id),
       ['instruction:base', 'context:summary', 'context:pair:2-2', 'turn:3', 'turn:4']
     );
+  } finally {
+    await session.close();
+  }
+});
+
+test('explore local compaction triggers on 64K overflow (keeping latest hot step) and 32K transition into build/fix/error', async (t) => {
+  // 1. 验证默认预算口径：tips=10K, explore=10K, summary=20K
+  assert.equal(DEFAULT_MAX_TIPS_TOKENS, 10_000);
+  assert.equal(DEFAULT_MAX_EXPLORE_TOKENS, 10_000);
+  assert.equal(DEFAULT_MAX_SUMMARY_TOKENS, 20_000);
+
+  // 2. 验证 detectToolTraceExploreRuns 精确区分 build / fix / error（含 explore 自身报错）以及尾部开放探索段
+  const runs = detectToolTraceExploreRuns([
+    entry(0, 'explore', true),
+    entry(1, 'explore', true),
+    entry(2, 'explore', false, 'read error'),
+    entry(3, 'explore', true),
+    entry(4, 'fix', true),
+    entry(5, 'explore', true),
+    entry(6, 'build', true),
+    entry(7, 'explore', true),
+    entry(8, 'explore', true),
+  ]);
+  assert.deepEqual(
+    runs.map((r) => ({
+      start: r.startStep,
+      end: r.endStep,
+      next: r.nextStep,
+      trigger: r.nextTrigger,
+    })),
+    [
+      { start: 0, end: 1, next: 2, trigger: 'error' },
+      { start: 3, end: 3, next: 4, trigger: 'fix' },
+      { start: 5, end: 5, next: 6, trigger: 'build' },
+      { start: 7, end: 8, next: undefined, trigger: undefined },
+    ]
+  );
+
+  // 3. 端到端测试 64K 溢出（压 [0..1] 保留最新热步 turn:2）+ 32K 切出遇到 error（压 [2..3] 保留 turn:4 报错现场并随后闭合 Pair）
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-explore-local-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const bigA = 'EXPLORE_PAYLOAD_A_'.repeat(30); // ~135 tok
+  const bigB = 'EXPLORE_PAYLOAD_B_'.repeat(30);
+  const bigC = 'EXPLORE_PAYLOAD_C_'.repeat(30);
+  const bigD = 'EXPLORE_PAYLOAD_D_'.repeat(30);
+
+  let streamIdx = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    const idx = streamIdx++;
+    // S0 + S1 + S2 全 explore(ok)，累计 > exploreMaxTokens(300) => 溢出触发，压 turn:0..1，留 turn:2 热步！
+    if (idx === 0) return makeRunJsTurn('c0', 'explore', `return ${JSON.stringify(bigA)}`);
+    if (idx === 1) return makeRunJsTurn('c1', 'explore', `return ${JSON.stringify(bigB)}`);
+    if (idx === 2) return makeRunJsTurn('c2', 'explore', `return ${JSON.stringify(bigC)}`);
+    // S3 继续 explore(ok)，此时活跃段为 S2+S3 (> exploreTransitionTokens=160 但 < 64K 阈值 360)
+    if (idx === 3) return makeRunJsTurn('c3', 'explore', `return ${JSON.stringify(bigD)}`);
+    // S4 遇到 error => 触发 32K 切出压缩 turn:2..3，turn:4(error) 保留原文！
+    if (idx === 4) return makeRunJsTurn('c4', 'build', 'throw new Error("S4_ERR_AFTER_EXPLORE")');
+    // S5 恢复 build(ok) => 闭合 Pair [4..4]，局部压缩 turn:4 成 <pair_tip>！
+    if (idx === 5) return makeRunJsTurn('c5', 'build', 'return "S5_FIXED_BUILD"');
+    return makeTextTurn('all explore and pair local compactions succeeded');
+  });
+
+  const genPrompts: string[] = [];
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    const text = JSON.stringify(request.prompt);
+    genPrompts.push(text);
+    if (genPrompts.length === 1) return makeGenerateResult('EXPLORE_MAP_0_1: src/a.ts lines 10-40');
+    if (genPrompts.length === 2) return makeGenerateResult('EXPLORE_MAP_2_3: src/c.ts lines 50-90');
+    if (genPrompts.length === 3) return makeGenerateResult('<tip>\nGuard S4_ERR_AFTER_EXPLORE cleanly.\n</tip>');
+    return makeGenerateResult('FULL_SUMMARY_USER_AND_BUILD_ONLY');
+  });
+
+  // 每条 turn 含输入代码 + 返回输出合计约 280 tokens：
+  // - exploreMaxTokens=700 => S0+S1 (~560 < 700) 不触发，S0+S1+S2 (~840 >= 700) 触发 64K 溢出压 [0..1] 留 S2！
+  // - exploreTransitionTokens=450 => 之后 S2+S3 (~560 >= 450 且 < 700) 遇到 S4(error) 触发 32K 切出压 [2..3] 留 S4！
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 10,
+    compaction: {
+      enabled: true,
+      contextWindow: 100_000,
+      reserveTokens: 10_000,
+      exploreTransitionTokens: 450,
+      exploreMaxTokens: 700,
+    },
+  });
+  try {
+    const res = await session.send({ prompt: 'Please be direct and fix module C; never ignore tests.' });
+    assert.equal(res.finalText, 'all explore and pair local compactions succeeded');
+
+    // 验证 3 次局部压缩依次为：Explore(0..1 overflow，留 S2 参考) -> Explore(2..3 transition=error，留 S4 参考) -> Pair(4..4)
+    assert.equal(genPrompts.length, 3);
+    assert.match(genPrompts[0]!, /<explore_turns_to_compact steps=\\"0\.\.1\\">/);
+    assert.match(genPrompts[0]!, /<following_turn_reference step=\\"2\\" kept_in_context=\\"true\\">/);
+    assert.match(genPrompts[1]!, /<explore_turns_to_compact steps=\\"2\.\.3\\">/);
+    assert.match(genPrompts[1]!, /<following_turn_reference step=\\"4\\" trigger=\\"error\\" kept_in_context=\\"true\\">/);
+    assert.match(genPrompts[2]!, /<pair_turns_to_compact steps=\\"4\.\.4\\">/);
+
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      [
+        'instruction:base',
+        'message:1',
+        'context:explore:0-1',
+        'context:explore:2-3',
+        'context:pair:4-4',
+        'turn:5',
+        'turn:6',
+      ]
+    );
+    // 验证每个局部 explore 块都自带时间线步数索引标题（### [steps A..B]）
+    const exp01 = session.context.getSnippets().find((s) => s.id === 'context:explore:0-1');
+    const exp23 = session.context.getSnippets().find((s) => s.id === 'context:explore:2-3');
+    assert.ok(exp01?.kind === 'block' && exp01.content.includes('### [steps 0..1]'));
+    assert.ok(exp23?.kind === 'block' && exp23.content.includes('### [steps 2..3]'));
+  } finally {
+    await session.close();
+  }
+});
+
+test('full compaction reconciles timeline-indexed explore summaries into summary (<=20K), keeps tips (<=10K) separate, and replays from JSONL', async (t) => {
+  const prevHome = process.env.MYHELPER_HOME;
+  const home = await mkdtemp(join(tmpdir(), 'myhelper-timeline-home-'));
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-timeline-cwd-'));
+  process.env.MYHELPER_HOME = home;
+  t.after(async () => {
+    if (prevHome === undefined) delete process.env.MYHELPER_HOME;
+    else process.env.MYHELPER_HOME = prevHome;
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const bigExplore = 'EXPLORE_ARCHITECTURE_FACT_'.repeat(30);
+  let streamIdx = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    const idx = streamIdx++;
+    if (idx === 0) return makeRunJsTurn('c0', 'explore', `return ${JSON.stringify(bigExplore)}`);
+    if (idx === 1) return makeRunJsTurn('c1', 'build', 'throw new Error("BUILD_PITFALL_X")');
+    if (idx === 2) return makeRunJsTurn('c2', 'build', 'return "BUILD_MILESTONE_DONE"');
+    return makeTextTurn('ready for global compact');
+  });
+
+  const fullCompactPrompts: string[] = [];
+  let genIdx = 0;
+  let forceStandaloneOnce = false;
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    const idx = genIdx++;
+    const promptJson = JSON.stringify(request.prompt);
+    if (idx === 0) {
+      // Explore(0..0) transition=error
+      return makeGenerateResult('TIMELINE_EXPLORE_FACT: core/engine.ts#L42-L88');
+    }
+    if (idx === 1) {
+      // Pair(1..1)
+      return makeGenerateResult(
+        '<tip>\nVERBATIM_TIP_RULE: Never pass raw paths without normalization.\n</tip>\n<workspace_changes>\nUpdated src/path.ts\n</workspace_changes>'
+      );
+    }
+    if (forceStandaloneOnce && (request.tools?.length ?? 0) > 0) {
+      throw new Error('force standalone path check');
+    }
+    fullCompactPrompts.push(promptJson);
+    return makeGenerateResult(
+      '1. User Context: terse & strict\n2. Build: done\n3. Explore [step 0]: core/engine.ts#L42-L88'
+    );
+  });
+
+  const logger = createJsonlLoggerFeature({ cwd });
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 8,
+    compaction: {
+      enabled: true,
+      contextWindow: 100_000,
+      reserveTokens: 10_000,
+      exploreTransitionTokens: 100,
+      exploreMaxTokens: 1000,
+      maxTipsTokens: 10_000,
+      maxExploreTokens: 10_000,
+      maxSummaryTokens: 20_000,
+    },
+    features: [logger],
+  });
+
+  try {
+    await session.send({ prompt: 'User strong preference: keep responses terse and never break API.' });
+
+    // 1. Fork 全量压缩：explore 纳入全量压缩综合核验（要求保留 [steps A..B] 时间线索引），tips 仍独立保留且防重复
+    const compactRes = await session.compact?.();
+    assert.equal(compactRes?.compacted, true);
+    assert.equal(compactRes?.strategy, 'fork');
+    assert.equal(compactRes?.tipsId, 'context:tips');
+    assert.equal(genIdx, 3);
+    assert.equal(fullCompactPrompts.length, 1);
+
+    const forkPrompt = fullCompactPrompts[0]!;
+    assert.match(forkPrompt, /<preserved_elsewhere_do_not_repeat>/);
+    assert.match(forkPrompt, /<tips>/);
+    assert.match(forkPrompt, /User Input History, Requirements & Strong Signals/);
+    assert.match(forkPrompt, /Build Progress, Technical Decisions & Workspace State/);
+    assert.match(forkPrompt, /Timeline-Indexed Exploration & Uncovered Context/);
+    assert.match(forkPrompt, /explore_summary \(timeline-indexed\)/);
+
+    // 校验全量压缩后只留 context:summary + context:tips（不再另存独立 context:explore 块）
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      ['instruction:base', 'context:summary', 'context:tips']
+    );
+    const tipsSnippet = session.context.getSnippets().find((s) => s.id === 'context:tips');
+    assert.ok(tipsSnippet?.kind === 'block' && tipsSnippet.tag === 'tips');
+    assert.match(tipsSnippet.content, /VERBATIM_TIP_RULE: Never pass raw paths without normalization\./);
+    assert.doesNotMatch(tipsSnippet.content, /Updated src\/path\.ts/);
+
+    // 2. 再发一轮对话并强制走 Standalone 降级路径：
+    //    - tips 正文物理省略不重复抄写，且跨二次全量压缩无损存活；
+    //    - 新产生的带时间线索引的 explore 摘要仍送入全量压缩综合核验！
+    forceStandaloneOnce = true;
+    await session.send({ prompt: 'follow up after first full compact' });
+    const compactRes2 = await session.compact?.();
+    assert.equal(compactRes2?.compacted, true);
+    assert.equal(compactRes2?.strategy, 'standalone');
+
+    const standalonePrompt = fullCompactPrompts[1]!;
+    assert.match(standalonePrompt, /ALREADY PRESERVED SEPARATELY in <tips>/);
+    assert.doesNotMatch(standalonePrompt, /VERBATIM_TIP_RULE: Never pass raw paths without normalization\./);
+    assert.match(standalonePrompt, /Explore \[step 0\]: core\/engine\.ts#L42-L88/);
+
+    assert.deepEqual(
+      session.context.getSnippets().map((s) => s.id),
+      ['instruction:base', 'context:summary', 'context:tips']
+    );
+    const tipsAfter2 = session.context.getSnippets().find((s) => s.id === 'context:tips');
+    assert.ok(tipsAfter2?.kind === 'block' && tipsAfter2.content.includes('VERBATIM_TIP_RULE'));
+  } finally {
+    await session.close();
+  }
+
+  // 3. 验证 JSONL 恢复精确还原 context:summary + context:tips
+  const resumedFeature = await createSessionResumeFeature({ target: logger.filePath, cwd });
+  const resumed = await createAgentSession({
+    cwd,
+    compaction: { enabled: false },
+    features: [resumedFeature],
+  });
+  try {
+    assert.deepEqual(
+      resumed.context.getSnippets().map((s) => s.id),
+      ['instruction:base', 'context:summary', 'context:tips']
+    );
+    const restoredTips = resumed.context.getSnippets().find((s) => s.id === 'context:tips');
+    assert.ok(restoredTips?.kind === 'block' && restoredTips.content.includes('VERBATIM_TIP_RULE'));
+  } finally {
+    await resumed.close();
+  }
+});
+
+test('local explore cap (maxExploreTokens) and full summary cap (maxSummaryTokens) are strictly enforced', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-budget-caps-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const bigExplore = 'HUGE_EXPLORE_DATA_'.repeat(30);
+  let streamIdx = 0;
+  t.mock.method(localModel, 'doStream', async () => {
+    const idx = streamIdx++;
+    if (idx === 0) return makeRunJsTurn('c0', 'explore', `return ${JSON.stringify(bigExplore)}`);
+    if (idx === 1) return makeRunJsTurn('c1', 'build', 'return "built"');
+    return makeTextTurn('done');
+  });
+
+  let summaryTightenCalled = false;
+  let genIdx = 0;
+  t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
+    const idx = genIdx++;
+    const promptJson = JSON.stringify(request.prompt);
+    if (idx === 0) {
+      // Explore(0..0) 故意吐出超长内容，验证被 maxExploreTokens=35 硬截断在预算内且保留时间线标题
+      return makeGenerateResult('EXPLORE_FACT_DETAIL '.repeat(30));
+    }
+    if (promptJson.includes('<summary_to_tighten>')) {
+      summaryTightenCalled = true;
+      return makeGenerateResult('TIGHTENED_SUMMARY_WITHIN_CAP');
+    }
+    // 全量主摘要故意返回超长文本（> maxSummaryTokens=25），验证触发收紧与硬上限保护
+    return makeGenerateResult('OVERLONG_MAIN_SUMMARY_CONTENT '.repeat(30));
+  });
+
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 6,
+    compaction: {
+      enabled: true,
+      contextWindow: 100_000,
+      reserveTokens: 10_000,
+      exploreTransitionTokens: 100,
+      exploreMaxTokens: 1000,
+      maxExploreTokens: 35,
+      maxSummaryTokens: 25,
+    },
+  });
+  try {
+    await session.send({ prompt: 'verify explore and summary caps' });
+
+    // 验证局部 Explore 块带 ### [step 0] 时间线标题且严格 <= maxExploreTokens (35)
+    const localExplore = session.context.getSnippets().find((s) => s.id === 'context:explore:0-0');
+    assert.ok(localExplore?.kind === 'block');
+    const localExploreBody = localExplore.content.split('\n\n').slice(1).join('\n\n');
+    assert.match(localExploreBody, /^### \[step 0\]/);
+    assert.ok(estimateTokenCount(localExploreBody) <= 35);
+
+    // 验证全量压缩吸收 explore 后，主摘要触发收紧且严格 <= maxSummaryTokens (25)
+    const res = await session.compact?.();
+    assert.equal(res?.compacted, true);
+    assert.equal(summaryTightenCalled, true);
+    assert.equal(res?.summary, 'TIGHTENED_SUMMARY_WITHIN_CAP');
+    assert.ok(estimateTokenCount(res?.summary ?? '') <= 25);
   } finally {
     await session.close();
   }

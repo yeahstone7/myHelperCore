@@ -27,6 +27,8 @@ export interface DefaultAgentRuntimeOptions {
   compactor?: CompactionProducer;
   /** 可选：高水位自动压缩阈值与开关配置。 */
   compaction?: CompactionConfig;
+  /** 可选：是否在多轮推理请求中回传历史 assistant 思考内容（供 Explore Token 占用估算对齐发送口径），默认 true。 */
+  preserveReasoning?: boolean;
   /** 可选：初始事件水合得到的历史统计与最近输入水位。 */
   initialStats?: Partial<RuntimeInitialStats>;
   /** 可选：关闭运行时需要执行的外部解绑回调（如卸载 Features 与 Context）。 */

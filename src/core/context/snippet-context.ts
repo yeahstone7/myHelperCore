@@ -217,8 +217,8 @@ export class SnippetContext implements AgentContext {
 
   /**
    * 处理 context.compacted 事件：
-   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` / `<pair_tip>` 交接块，
-   * 若全量压缩附带独立提纯的 `tips`，则紧随 `<summary>` 后写入 `<tips>` 经验块，
+   * 精确移除被折叠的旧时间线片段并在首个被移除位置原地插入 `<summary>` / `<pair_tip>` / `<explore_summary>` 块；
+   * 若全量压缩附带独立留存的 `tips`，则紧随 `<summary>` 后写入 `<tips>` 经验块，
    * 同时完整保留系统指令、所有活跃扩展 BlockSnippet 及受保护的未闭合尾部轮次。
    */
   private onContextCompacted(event: ContextCompactedEvent): void {
@@ -228,24 +228,37 @@ export class SnippetContext implements AgentContext {
     const { summaryId, summary, tipsId, tips, reason, strategy, removedSnippetIds } = event.payload;
     const removedSet = new Set(removedSnippetIds);
     const isPair = reason === 'pair';
-    const pairSteps = isPair ? extractPairStepRange(summaryId) : undefined;
+    const isExplore = reason === 'explore';
+    const isLocal = isPair || isExplore;
+    const localSteps = isPair
+      ? extractRangeFromId(summaryId, 'context:pair:')
+      : isExplore
+        ? extractRangeFromId(summaryId, 'context:explore:')
+        : undefined;
+    const summaryHeader = isPair
+      ? PAIR_COMPACTION_HANDOFF_HEADER
+      : isExplore
+        ? EXPLORE_COMPACTION_HANDOFF_HEADER
+        : COMPACTION_HANDOFF_HEADER;
+    const summaryTag = isPair ? 'pair_tip' : isExplore ? 'explore_summary' : 'summary';
+
     const summarySnippet: BlockSnippet = {
       id: summaryId,
       kind: 'block',
       slot: 'timeline',
-      tag: isPair ? 'pair_tip' : 'summary',
+      tag: summaryTag,
       attrs: {
         reason,
         strategy,
-        ...(pairSteps ? { steps: pairSteps } : {}),
+        ...(localSteps ? { steps: localSteps } : {}),
       },
-      content: `${isPair ? PAIR_COMPACTION_HANDOFF_HEADER : COMPACTION_HANDOFF_HEADER}\n\n${summary}`,
+      content: `${summaryHeader}\n\n${summary}`,
       createdAt: event.timestamp,
       source: event.source,
     };
 
     const resolvedTipsId = tipsId ?? DEFAULT_TIPS_SNIPPET_ID;
-    const trimmedTips = !isPair && tips ? tips.trim() : '';
+    const trimmedTips = !isLocal && tips ? tips.trim() : '';
     const tipsSnippet: BlockSnippet | undefined = trimmedTips
       ? {
           id: resolvedTipsId,
@@ -262,6 +275,11 @@ export class SnippetContext implements AgentContext {
     const previousEntries = [...this.snippets.entries()];
     this.snippets.clear();
 
+    const insertReplacementBlocks = () => {
+      this.snippets.set(summaryId, summarySnippet);
+      if (tipsSnippet) this.snippets.set(tipsSnippet.id, tipsSnippet);
+    };
+
     // 在首个被折叠片段的原位置写入新摘要块（及紧随其后的独立 tips 块），其余保留片段维持原有顺序
     let inserted = false;
     for (const [id, snippet] of previousEntries) {
@@ -271,8 +289,7 @@ export class SnippetContext implements AgentContext {
         (tipsSnippet !== undefined && id === tipsSnippet.id)
       ) {
         if (!inserted) {
-          this.snippets.set(summaryId, summarySnippet);
-          if (tipsSnippet) this.snippets.set(tipsSnippet.id, tipsSnippet);
+          insertReplacementBlocks();
           inserted = true;
         }
         continue;
@@ -281,8 +298,7 @@ export class SnippetContext implements AgentContext {
     }
 
     if (!inserted) {
-      this.snippets.set(summaryId, summarySnippet);
-      if (tipsSnippet) this.snippets.set(tipsSnippet.id, tipsSnippet);
+      insertReplacementBlocks();
     }
     for (const id of removedSet) {
       this.pendingAfterTurn.delete(id);
@@ -315,12 +331,14 @@ const COMPACTION_HANDOFF_HEADER =
 const PAIR_COMPACTION_HANDOFF_HEADER =
   'A resolved error-fix loop was compacted into the concise tip below. Follow the tip to avoid repeating the mistake and keep the persisted workspace changes in mind.';
 
+const EXPLORE_COMPACTION_HANDOFF_HEADER =
+  'An exploration phase was compacted into the timeline-indexed codebase and environment map below. Newer step ranges and subsequent build edits supersede earlier findings if they conflict.';
+
 const TIPS_HANDOFF_HEADER =
   'Distilled reusable tips preserved from earlier resolved error-fix loops. Follow these rules strictly to avoid repeating past mistakes.';
 
-/** 从 `context:pair:<start>-<end>` 形式的摘要块 ID 中提取步数区间标签。 */
-function extractPairStepRange(summaryId: string): string | undefined {
-  const prefix = 'context:pair:';
+/** 从 `<prefix><start>-<end>` 形式的局部压缩块 ID 中提取步数区间标签。 */
+function extractRangeFromId(summaryId: string, prefix: string): string | undefined {
   if (!summaryId.startsWith(prefix)) return undefined;
   const range = summaryId.slice(prefix.length).trim();
   return /^\d+-\d+$/.test(range) ? range : undefined;

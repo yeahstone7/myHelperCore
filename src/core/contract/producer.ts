@@ -1,7 +1,7 @@
 import type { LanguageModelUsage } from 'ai';
 import type { AgentRunResult } from './agent.ts';
 import type { StreamConsumer } from './consumer.ts';
-import type { AgentContext, ToolTracePair } from './context.ts';
+import type { AgentContext, ToolTraceExploreRun, ToolTracePair } from './context.ts';
 import type { CompactionReason, CompactionStrategy, EventBus } from './event.ts';
 
 /** 单次生产小循环的可选执行控制参数。 */
@@ -34,18 +34,32 @@ export interface CompactionConfig {
   reserveTokens?: number;
   /** 是否启用基于 `toolTrace` 负向/正向突变 Pair 的在线局部压缩，默认跟随 `enabled`（即开启自动压缩时为 true）。 */
   pairCompaction?: boolean;
+  /** 是否启用基于连续 `explore(ok)` 的在线局部压缩，默认跟随 `enabled`。 */
+  exploreCompaction?: boolean;
+  /** 连续 `explore(ok)` 遇到 `build/fix/error` 切出时触发局部压缩的 Token 门槛，默认 32000。 */
+  exploreTransitionTokens?: number;
+  /** 连续 `explore(ok)` 未切出时触发硬上限局部压缩的 Token 门槛，默认 64000。 */
+  exploreMaxTokens?: number;
   /** 全量压缩时独立保留的纯 Tip 经验块 Token 上限，默认 10000（超出时先蒸馏去重再兜底截断）。 */
   maxTipsTokens?: number;
+  /** Explore 局部压缩产出的探索事实块 Token 上限，默认 10000（块内附带时间线步数索引，全量压缩时并入综合考量）。 */
+  maxExploreTokens?: number;
+  /** 全量压缩正文摘要（`context:summary`）的 Token 上限，默认 20000。 */
+  maxSummaryTokens?: number;
 }
 
 /** 单次上下文压缩请求的入参选项。 */
 export interface CompactOptions {
-  /** 触发来源：达到阈值自动触发、用户手动触发，或突变 Pair 触发局部压缩，默认 'manual'。 */
+  /** 触发来源：达到阈值自动触发、用户手动触发、突变 Pair 局部压缩，或重度 Explore 局部压缩，默认 'manual'。 */
   reason?: CompactionReason;
   /** 可选：用户通过 `/compact <focus>` 指定的重点保留方向。 */
   focus?: string;
   /** 可选：当 `reason === 'pair'` 时指定要局部压缩的闭合突变 Pair 区间。 */
   pair?: ToolTracePair;
+  /** 可选：当 `reason === 'explore'` 时指定要局部压缩的连续 `explore(ok)` 区间。 */
+  exploreRun?: ToolTraceExploreRun;
+  /** 可选：标识本次 Explore 局部压缩由 64K 溢出还是 32K 状态切出触发。 */
+  exploreTrigger?: 'overflow' | 'transition';
   /** 触发前最近一步观测到的输入 Token 数（供事件审计记录）。 */
   beforeInputTokens?: number;
   /** 可选：触发本次自动压缩的推理轮次编号。 */
