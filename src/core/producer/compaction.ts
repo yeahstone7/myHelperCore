@@ -27,7 +27,7 @@ const MAX_TOOL_RESULT_CHARS = 12_000;
 
 /**
  * 独立上下文压缩生产器（基于 Vercel AI SDK `generateText`）：
- * - 全量压缩优先走 Cache-Safe Fork（复用热前缀吃满 KV Cache），失败时自动降级独立摘要；
+ * - 全量压缩统一走 Cache-Safe Fork（复用热前缀吃满 KV Cache，不再降级为无缓存独立摘要）；
  * - 突变 Pair 局部压缩使用专属高思考强度模型（`pairModel` / `high`），仅针对负向→正向闭环轮次生成结构化避坑 Tip 并原位替换，
  *   最终统一发射 `context.compacted` 领域事件。
  */
@@ -79,12 +79,7 @@ export class AiSdkCompactionProducer implements CompactionProducer {
       };
     }
 
-    const generated = await this.generateSummary(
-      context,
-      collapsible,
-      options.focus,
-      options.signal
-    );
+    const generated = await this.generateSummary(context, options.focus, options.signal);
     const removedSnippetIds = collapsible.map((s) => s.id);
 
     await eventBus.emit({
@@ -200,60 +195,35 @@ export class AiSdkCompactionProducer implements CompactionProducer {
     };
   }
 
-  /** 生成结构化交接摘要：优先复用热前缀执行 Cache-Safe Fork，失败或返回空正文时降级为独立摘要调用。 */
+  /** 生成全量结构化交接摘要：严格复用热前缀执行 Cache-Safe Fork（不再降级无缓存 standalone 路径）。 */
   private async generateSummary(
     context: AgentContext,
-    collapsible: readonly ContextSnippet[],
     focus?: string,
     signal?: AbortSignal
   ): Promise<SummaryGenerationResult> {
     signal?.throwIfAborted();
 
-    // 路径 1：Cache-Safe Fork（复用完全一致的 instructions + tools + 历史前缀，尾部追加摘要指令）
-    try {
-      const material = context.snapshotMaterial
-        ? await context.snapshotMaterial()
-        : await context.prepare(0);
-      const prefixMessages = this.preserveReasoning
-        ? material.messages
-        : stripReasoningPartsFromMessages(material.messages);
-      const result = await generateText({
-        model: this.model,
-        instructions: material.instructions,
-        messages: [...prefixMessages, { role: 'user', content: buildForkCompactPrompt(focus) }],
-        tools: material.tools,
-        toolChoice: 'none',
-        ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
-        ...(signal ? { abortSignal: signal } : {}),
-      });
-      const summary = result.text.trim();
-      if (summary) {
-        return { summary, strategy: 'fork', usage: result.usage };
-      }
-    } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
-        throw error;
-      }
-      // Fork 可能因上下文已超硬上限或后端不支持 toolChoice=none 失败，交由下方独立路径兜底
-    }
-
-    signal?.throwIfAborted();
-
-    // 路径 2：独立摘要兜底（仅序列化待折叠旧片段并做长度封顶，不带工具定义）
-    const transcript = serializeSnippetsForFallback(collapsible, this.maxFallbackChars);
-    const fallback = await generateText({
+    const material = context.snapshotMaterial
+      ? await context.snapshotMaterial()
+      : await context.prepare(0);
+    const prefixMessages = this.preserveReasoning
+      ? material.messages
+      : stripReasoningPartsFromMessages(material.messages);
+    const result = await generateText({
       model: this.model,
-      system: STANDALONE_COMPACT_SYSTEM,
-      prompt: buildStandaloneCompactPrompt(transcript, focus),
+      instructions: material.instructions,
+      messages: [...prefixMessages, { role: 'user', content: buildForkCompactPrompt(focus) }],
+      tools: material.tools,
+      toolChoice: 'none',
       ...(this.providerOptions ? { providerOptions: this.providerOptions } : {}),
       ...(signal ? { abortSignal: signal } : {}),
     });
-    const summary = fallback.text.trim();
+    const summary = result.text.trim();
     if (!summary) {
       throw new Error('Compaction model returned an empty summary');
     }
 
-    return { summary, strategy: 'standalone', usage: fallback.usage };
+    return { summary, strategy: 'fork', usage: result.usage };
   }
 }
 
@@ -311,18 +281,6 @@ function buildForkCompactPrompt(focus?: string): string {
   }
   lines.push('</compact_request>');
   return lines.join('\n');
-}
-
-/** 构造超窗降级路径使用的独立摘要用户提示词。 */
-function buildStandaloneCompactPrompt(transcript: string, focus?: string): string {
-  const parts = [
-    'Produce a structured handoff summary (Goal & Constraints, Progress & Key Decisions, Files & Workspace State, Errors & Pitfalls, Next Steps) for the following conversation history.',
-  ];
-  if (focus?.trim()) {
-    parts.push(`Prioritize this user focus: ${focus.trim()}`);
-  }
-  parts.push('', '<conversation_history>', transcript, '</conversation_history>');
-  return parts.join('\n');
 }
 
 /** 将待折叠片段序列化为受字符预算保护的纯文本记录：剥离旧 reasoning 并对助手调用与工具结果分部件限长，防止长思考挤掉报错栈。 */
@@ -463,9 +421,6 @@ function buildPairCompactPrompt(
 
   return sections.join('\n');
 }
-
-const STANDALONE_COMPACT_SYSTEM =
-  'You are a precise coding-session compaction engine. Output ONLY a concise, factual handoff summary that preserves exact file paths, symbol names, verified facts, constraints, and pending next steps.';
 
 const PAIR_COMPACT_SYSTEM =
   'You are a surgical context-compaction engine for coding agents. Collapse a resolved error-fix loop into a minimal, high-signal tip while strictly preserving any surviving file edits or workspace changes.';

@@ -244,8 +244,8 @@ test('manual session.compact(focus) skips empty sessions, injects focus into For
   await session.close();
 });
 
-test('AiSdkCompactionProducer falls back to standalone summarization when Cache-Safe Fork fails', async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-compact-fallback-'));
+test('AiSdkCompactionProducer uses Cache-Safe Fork only and propagates errors without standalone fallback', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-compact-nofallback-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
 
   t.mock.method(localModel, 'doStream', async () =>
@@ -268,14 +268,8 @@ test('AiSdkCompactionProducer falls back to standalone summarization when Cache-
   let genCall = 0;
   t.mock.method(localModel, 'doGenerate', async (request: Parameters<typeof localModel.doGenerate>[0]) => {
     genCall++;
-    if (genCall === 1) {
-      assert.ok((request.tools?.length ?? 0) > 0, 'first attempt should be Cache-Safe Fork with tools');
-      throw new Error('context_length_exceeded');
-    }
-
-    assert.equal(request.tools?.length ?? 0, 0, 'fallback attempt should be standalone without tools');
-    assert.match(JSON.stringify(request.prompt), /overflow test prompt/);
-    return makeGenerateResult('STANDALONE_FALLBACK_SUMMARY', 40, 0, 20);
+    assert.ok((request.tools?.length ?? 0) > 0, 'full compaction must always use Cache-Safe Fork with tools');
+    throw new Error('context_length_exceeded');
   });
 
   const bus = new InMemoryEventBus();
@@ -287,15 +281,12 @@ test('AiSdkCompactionProducer falls back to standalone summarization when Cache-
   t.after(() => session.close());
 
   await session.send({ prompt: 'overflow test prompt' });
-  const result = await session.compact?.();
+  await assert.rejects(() => session.compact!(), /context_length_exceeded/);
   await session.close();
 
-  assert.equal(genCall, 2);
-  assert.equal(result?.compacted, true);
-  assert.equal(result?.strategy, 'standalone');
-  assert.equal(result?.summary, 'STANDALONE_FALLBACK_SUMMARY');
-
-  const compactEvent = bus.getHistory().find((e) => e.type === 'context.compacted');
-  assert.ok(compactEvent?.type === 'context.compacted');
-  assert.equal(compactEvent.payload.strategy, 'standalone');
+  assert.equal(genCall, 1);
+  assert.equal(
+    bus.getHistory().some((e) => e.type === 'context.compacted'),
+    false
+  );
 });

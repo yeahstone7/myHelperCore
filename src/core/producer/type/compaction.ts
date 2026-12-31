@@ -14,7 +14,7 @@ export interface AiSdkCompactionProducerOptions {
   preserveReasoning?: boolean;
   /** 写入上下文的摘要块唯一标识，默认 `context:summary`。 */
   summaryId?: string;
-  /** 超窗降级走独立摘要时的最大历史文本字符预算，默认 60000。 */
+  /** Pair 局部压缩序列化待折叠轮次时的最大历史文本字符预算，默认 120000。 */
   maxFallbackChars?: number;
 }
 
