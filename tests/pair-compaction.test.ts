@@ -13,6 +13,7 @@ import type {
   ModelExecutionConfig,
   ToolTraceEntry,
 } from '../src/core/contract/index.ts';
+import { createChecklistFeature } from '../src/features/checklist/index.ts';
 import { createJsonlLoggerFeature, createSessionResumeFeature } from '../src/features/logger/index.ts';
 import { localModel } from '../src/models/index.ts';
 import { createAgentSession } from '../src/session/index.ts';
@@ -464,4 +465,96 @@ test('pair compaction failure is isolated without crashing the main agent loop o
   assert.equal(result.finalText, 'survived pair compaction error');
   // 同一失败 Pair 仅尝试一次，后续 Step 2 不得死循环重试
   assert.equal(generateAttempts, 1);
+});
+
+test('pair compaction splices frozen segments in-place so earlier checklist updates never invalidate KV cache prefix', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'myhelper-pair-kv-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  // 复现真实缓存击穿场景：
+  // S0: 创建 checklist v1（落盘在早期位置，相当于“第 2 页”）
+  // S1: 正常干活（相当于“第 3~50 页”）
+  // S2: 更新 checklist v1 -> v2（FrozenPrefixContext 保持早期 v1 不动，只在队尾追加 <context_update v2>）
+  // S3: 报错（负向起点）
+  // S4: 恢复正常（闭合 Pair [3..3]，触发 Pair 局部压缩替换 turn:3）
+  // S5: 再次更新 checklist v2 -> v3，验证后续增量 diff 依然正常工作且前面已冻结前缀逐字节零变动
+  // S6: 收敛回复
+  let streamIdx = 0;
+  const capturedPrompts: Array<Parameters<typeof localModel.doStream>[0]['prompt']> = [];
+  t.mock.method(localModel, 'doStream', async (request: Parameters<typeof localModel.doStream>[0]) => {
+    capturedPrompts.push(request.prompt);
+    const idx = streamIdx++;
+    if (idx === 0) {
+      return makeRunJsTurn(
+        'c0',
+        'explore',
+        'return await tools.call("checklist__update", { items: [{ title: "CHECKLIST_V1_EARLY", status: "in_progress" }] })'
+      );
+    }
+    if (idx === 1) {
+      return makeRunJsTurn('c1', 'build', 'return "MIDDLE_WORK_UNCHANGED_17K"');
+    }
+    if (idx === 2) {
+      return makeRunJsTurn(
+        'c2',
+        'build',
+        'return await tools.call("checklist__update", { items: [{ title: "CHECKLIST_V2_UPDATED", status: "in_progress" }] })'
+      );
+    }
+    if (idx === 3) {
+      return makeRunJsTurn('c3', 'build', 'throw new Error("PAIR_ERR_AT_S3")');
+    }
+    if (idx === 4) {
+      return makeRunJsTurn('c4', 'build', 'return "RECOVERED_AT_S4"');
+    }
+    if (idx === 5) {
+      return makeRunJsTurn(
+        'c5',
+        'build',
+        'return await tools.call("checklist__update", { items: [{ title: "CHECKLIST_V3_AFTER_PAIR", status: "done" }] })'
+      );
+    }
+    return makeTextTurn('kv prefix preserved across pair compaction');
+  });
+
+  t.mock.method(localModel, 'doGenerate', async () =>
+    makeGenerateResult('1. What failed: PAIR_ERR_AT_S3\n2. Tip / Fix: guard input\n3. Persisted changes: None')
+  );
+
+  const session = await createAgentSession({
+    cwd,
+    maxSteps: 10,
+    compaction: { enabled: true, contextWindow: 100_000, reserveTokens: 10_000 },
+    features: [createChecklistFeature({ persistPath: join(cwd, 'checklist.json') })],
+  });
+
+  try {
+    const res = await session.send({ prompt: 'verify pair splice keeps frozen prefix byte-identical' });
+    assert.equal(res.finalText, 'kv prefix preserved across pair compaction');
+
+    // Step 3（Pair 前）的 prompt 长度即为“turn:3 之前的全部稳定前缀”（含 system、message:1、turn:0、checklist v1、turn:1、turn:2、<context_update v2>）
+    const prefixBeforePair = capturedPrompts[3]!;
+    const promptAfterPair = capturedPrompts[5]!;
+    const promptAfterV3Update = capturedPrompts[6]!;
+
+    // 核心断言：Pair 局部压缩后，turn:3 之前的整段前缀（包括旧版 CHECKLIST_V1_EARLY 与队尾 <context_update v2>）必须逐字节 100% 相等！
+    assert.deepEqual(
+      promptAfterPair.slice(0, prefixBeforePair.length),
+      prefixBeforePair,
+      'Frozen prefix before compacted pair must remain byte-identical (zero KV cache invalidation)'
+    );
+
+    const afterPairTailJson = JSON.stringify(promptAfterPair.slice(prefixBeforePair.length));
+    assert.match(afterPairTailJson, /<pair_tip reason=\\"pair\\" strategy=\\"standalone\\" steps=\\"3-3\\">/);
+    assert.match(afterPairTailJson, /RECOVERED_AT_S4/);
+    assert.doesNotMatch(afterPairTailJson, /throw new Error/);
+
+    // 后续再更新 checklist (v2 -> v3) 时，Step 5 之前的所有消息（含 <pair_tip>）同样 100% 保持不变，且队尾正常追加 v3 diff
+    assert.deepEqual(promptAfterV3Update.slice(0, promptAfterPair.length), promptAfterPair);
+    const tailV3Json = JSON.stringify(promptAfterV3Update.slice(promptAfterPair.length));
+    assert.match(tailV3Json, /<context_update action=\\"updated\\" id=\\"checklist:current\\"/);
+    assert.match(tailV3Json, /CHECKLIST_V3_AFTER_PAIR/);
+  } finally {
+    await session.close();
+  }
 });
