@@ -129,16 +129,16 @@ function makeSimpleStream(text: string): DoStreamResult {
   };
 }
 
-test('default model resolves to Kimi Code k3.2-flash with high reasoning effort, 1M context, and reasoning pruning', () => {
+test('default model resolves to Kimi Code k3.2-flash with high reasoning effort, 1M context, and reasoning preservation', () => {
   assert.equal(DEFAULT_MODEL_REF, 'kimi-code-plan-cn/k3.2-flash');
   assert.equal(DEFAULT_REASONING_EFFORT, 'high');
   assert.equal(defaultModel.fullId, 'kimi-code-plan-cn/k3.2-flash');
   assert.equal(defaultModel.deployment, 'cloud');
   assert.equal(defaultModel.protocol, 'openai-compatible');
   assert.equal(defaultModel.defaultCallOptions.reasoningEffort, 'high');
-  assert.equal(defaultModel.defaultCallOptions.preserveReasoning, false);
+  assert.equal(defaultModel.defaultCallOptions.preserveReasoning, undefined);
   assert.equal(defaultModel.defaultCallOptions.parallelToolCalls, false);
-  assert.equal(defaultModel.toExecutionConfig().preserveReasoning, false);
+  assert.equal(defaultModel.toExecutionConfig().preserveReasoning, true);
   assert.equal(defaultModel.limits.contextWindow, 1_048_576);
   assert.deepEqual(defaultModel.capabilities.reasoningEfforts, ['low', 'high', 'max']);
   assert.equal(defaultModel.capabilities.interleavedReasoningField, 'reasoning_content');
@@ -542,12 +542,12 @@ test('createAgentSession injects BaseModel directly without relying on global si
   }
 });
 
-test('preserveReasoning pruning applies by default only to Kimi K3.2 Flash and uses Vercel AI SDK pruneMessages', async () => {
-  // 1. Kimi K3.2 Flash 默认关闭思考回传，显式覆盖可重新开启
-  assert.equal(defaultModel.toExecutionConfig().preserveReasoning, false);
-  assert.equal(defaultModel.toExecutionConfig({ preserveReasoning: true }).preserveReasoning, true);
+test('preserveReasoning defaults to true for all models (including Kimi K3.2 Flash) and supports opt-out pruning', async () => {
+  // 1. Kimi K3.2 Flash 默认开启思考回传，显式覆盖可按需关闭
+  assert.equal(defaultModel.toExecutionConfig().preserveReasoning, true);
+  assert.equal(defaultModel.toExecutionConfig({ preserveReasoning: false }).preserveReasoning, false);
 
-  // 2. 其他模型（如 k3.1-pro / anthropic / 本地 oMLX）保持默认回传（preserveReasoning=true）
+  // 2. 其他云端与本地模型同样保持默认思考回传（preserveReasoning=true）
   const catalog = new ModelsDevCatalog({
     fetchImpl: (async () => {
       throw new Error('offline');
@@ -561,7 +561,7 @@ test('preserveReasoning pruning applies by default only to Kimi K3.2 Flash and u
   const claude = await registry.resolveModel('anthropic/claude-sonnet-4-6');
   const localOmlx = await registry.resolveModel('omlx/qwen4');
   assert.equal(k31Pro.toExecutionConfig().preserveReasoning, true);
-  assert.equal(k32Global.toExecutionConfig().preserveReasoning, false);
+  assert.equal(k32Global.toExecutionConfig().preserveReasoning, true);
   assert.equal(claude.toExecutionConfig().preserveReasoning, true);
   assert.equal(localOmlx.toExecutionConfig().preserveReasoning, true);
 

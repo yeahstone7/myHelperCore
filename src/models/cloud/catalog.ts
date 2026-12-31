@@ -23,15 +23,8 @@ export const DEFAULT_MODELS_DEV_ENDPOINT = 'https://models.dev/api.json';
 const DEFAULT_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CATALOG_TIMEOUT_MS = 10_000;
 const DEFAULT_CLOUD_CONTEXT_WINDOW = 131_072;
-/** 针对特定云端模型的内置默认调用策略（仅在模型实测明确受益时收口，不影响其他模型默认行为）。 */
-const BUILTIN_MODEL_DEFAULT_CALL_OPTIONS: Readonly<Record<string, ModelCallOptions>> = {
-  // 经 tb41-software-5 三题 A/B 实测，Kimi K3.2 Flash 关闭跨步思维链回传可在保持 KV Cache 命中的前提下显著降低上下文膨胀与耗时并提升通过率
-  'moonshotai/kimi-k3.2-flash': { preserveReasoning: false },
-  'kimi-code-plan-cn/k3.2-flash': { preserveReasoning: false },
-  'kimi-code-plan-global/k3.2-flash': { preserveReasoning: false },
-  'moonshotai/kimi-k3.2-flash-cn': { preserveReasoning: false },
-  'moonshotai-cn/kimi-k3.2-flash': { preserveReasoning: false },
-};
+/** 针对特定云端模型的内置默认调用策略（按需覆盖，当前所有模型默认开启多轮思考回传 `preserveReasoning: true`）。 */
+const BUILTIN_MODEL_DEFAULT_CALL_OPTIONS: Readonly<Record<string, ModelCallOptions>> = {};
 
 /** 解析特定模型的内置默认调用策略（按 canonical_model_id 与 `<provider>/<id>` 匹配）。 */
 function resolveBuiltinModelCallDefaults(
