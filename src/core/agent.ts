@@ -104,12 +104,6 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       ...(compactProviderOptions !== undefined ? { providerOptions: compactProviderOptions } : {}),
       pairModel: pairModelExec.languageModel,
       ...(pairProviderOptions !== undefined ? { pairProviderOptions } : {}),
-      ...(options.compaction?.maxTipsTokens !== undefined
-        ? { maxTipsTokens: options.compaction.maxTipsTokens }
-        : {}),
-      ...(options.compaction?.maxSummaryTokens !== undefined
-        ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
-        : {}),
     });
   const contextWindow = options.compaction?.contextWindow ?? modelExec.contextWindow;
   const defaultReserve = Math.min(
@@ -120,12 +114,6 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     enabled: options.compaction?.enabled ?? true,
     ...(options.compaction?.pairCompaction !== undefined
       ? { pairCompaction: options.compaction.pairCompaction }
-      : {}),
-    ...(options.compaction?.maxTipsTokens !== undefined
-      ? { maxTipsTokens: options.compaction.maxTipsTokens }
-      : {}),
-    ...(options.compaction?.maxSummaryTokens !== undefined
-      ? { maxSummaryTokens: options.compaction.maxSummaryTokens }
       : {}),
     contextWindow,
     reserveTokens: options.compaction?.reserveTokens ?? defaultReserve,

@@ -148,15 +148,12 @@ export const contextCompactedEventSchema = z.object({
   payload: z.object({
     summaryId: z.string().min(1),
     summary: z.string().min(1),
-    // 回放旧日志时仍需识别已落盘的探索摘要。
-    reason: compactionReasonSchema.or(z.literal('explore')),
+    reason: compactionReasonSchema,
     strategy: compactionStrategySchema,
     removedSnippetIds: z.array(z.string().min(1)),
     beforeInputTokens: z.number().nonnegative(),
     usage: z.object({}).passthrough().optional(),
     focus: z.string().optional(),
-    tipsId: z.string().min(1).optional(),
-    tips: z.string().min(1).optional(),
   }),
 });
 

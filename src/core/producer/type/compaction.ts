@@ -14,13 +14,7 @@ export interface AiSdkCompactionProducerOptions {
   preserveReasoning?: boolean;
   /** 写入上下文的摘要块唯一标识，默认 `context:summary`。 */
   summaryId?: string;
-  /** 写入上下文的独立 Tip 经验块唯一标识，默认 `context:tips`。 */
-  tipsId?: string;
-  /** 全量压缩时独立保留的纯 Tip 经验块 Token 上限，默认 10000。 */
-  maxTipsTokens?: number;
-  /** 全量压缩主摘要块（`context:summary`）的 Token 上限，默认 20000。 */
-  maxSummaryTokens?: number;
-  /** 超窗降级走独立摘要时的最大历史文本字符预算，默认 120000。 */
+  /** 超窗降级走独立摘要时的最大历史文本字符预算，默认 60000。 */
   maxFallbackChars?: number;
 }
 

@@ -1,8 +1,8 @@
 import type { ModelMessage, ToolResultPart, ToolSet } from 'ai';
 import type { RunJsReason } from './consumer.ts';
 import type {
+  CompactionReason,
   CompactionStrategy,
-  ContextCompactedEvent,
   EventSource,
   EventSourceTag,
   Unsubscribe,
@@ -112,8 +112,8 @@ export interface ToolTraceEntry {
 export interface ToolTraceArchive {
   /** 本次压缩写入的摘要块 ID（如 `context:summary`）。 */
   summaryId: string;
-  /** 记录原始压缩事件的原因，兼容旧会话归档。 */
-  reason: ContextCompactedEvent['payload']['reason'];
+  /** 触发本次压缩的原因（threshold 或 manual）。 */
+  reason: CompactionReason;
   /** 本次压缩实际采用的策略（fork 或 standalone）。 */
   strategy: CompactionStrategy;
   /** 本次压缩折叠移除的旧 Snippet ID 列表。 */
@@ -147,30 +147,18 @@ export interface ToolTracePair {
   entries: readonly ToolTraceEntry[];
 }
 
-/** 当前活跃窗口尾部尚未闭合的负向排错区间（已进入 error/fix 但尚未恢复正常态，全量压缩时需保护原文不被误删）。 */
-export interface ToolTraceOpenNegative {
-  /** 负向排错区间的起始轮次编号（含）。 */
-  startStep: number;
-  /** 触发负向突变的原因类型：工具报错（error）或模型自评修复（fix）。 */
-  negativeTrigger: 'error' | 'fix';
-  /** 当前已观测到的最后一个异常轮次编号（含）。 */
-  lastNegativeStep: number;
-}
-
 /**
  * 上下文层维护的独立 `toolTrace` 只读快照：
  * - `current`：当前活跃（尚未被压缩折叠）窗口的工具调用轨迹；
  * - `archives`：历次上下文压缩前保存的历史归档快照（压缩后仍完整可查）；
  * - `all`：跨压缩窗口按执行先后顺序展开的全量工具调用轨迹；
- * - `closedPairs`：当前活跃窗口中已闭合且尚未被压缩的负向/正向突变 Pair 列表；
- * - `openNegative`：可选，当前活跃窗口尾部尚未闭合的负向排错区间（供全量压缩保护排错现场）。
+ * - `closedPairs`：当前活跃窗口中已闭合且尚未被压缩的负向/正向突变 Pair 列表。
  */
 export interface ToolTraceSnapshot {
   readonly current: readonly ToolTraceEntry[];
   readonly archives: readonly ToolTraceArchive[];
   readonly all: readonly ToolTraceEntry[];
   readonly closedPairs: readonly ToolTracePair[];
-  readonly openNegative?: ToolTraceOpenNegative;
 }
 
 /**
